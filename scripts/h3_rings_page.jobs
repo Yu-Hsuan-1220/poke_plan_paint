@@ -1,0 +1,1 @@
+2	outputs/bench/h3_rings	--prompt_style rings_struct --steps 30 --ref_edge 768 --n_pokes 4 --ids 0100_421e9c4b1fbe59c3f54712f5d1217055 good_0280_c3d5fc3fdfb913be1a720a194156b656

@@ -57,31 +57,34 @@ while true; do
   done
   if [ $alldone = 1 ]; then [ ${#pid_gpu[@]} -eq 0 ] && { log "all jobs done"; exit 0; }; sleep 30; continue; fi
   if [ $need -lt 0 ] || [ ${#pid_gpu[@]} -ge "$MAXW" ]; then sleep 30; continue; fi
-  # idle-GPU bookkeeping
-  busy=$(nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader | sort -u)
-  mine=" ${pid_gpu[*]} "
-  GPU=""
-  while IFS=', ' read -r idx mem uuid; do
-    if [ "$mem" -lt 1000 ] && ! grep -q "$uuid" <<<"$busy" && [[ "$mine" != *" $idx "* ]]; then
-      [ -z "${since[$idx]}" ] && since[$idx]=$now
-      [ -z "$GPU" ] && [ $((now - since[$idx])) -ge 60 ] && GPU=$idx
-    else
-      unset "since[$idx]"
-    fi
-  done < <(nvidia-smi --query-gpu=index,memory.used,uuid --format=csv,noheader,nounits)
+  # idle-GPU bookkeeping: GPU = first GPU with no compute process and < 1000 MiB for >= 60 s straight
+  scan() {
+    local now=$(date +%s) busy mine=" ${pid_gpu[*]} " idx mem uuid
+    busy=$(nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader | sort -u)
+    GPU=""
+    while IFS=', ' read -r idx mem uuid; do
+      if [ "$mem" -lt 1000 ] && ! grep -q "$uuid" <<<"$busy" && [[ "$mine" != *" $idx "* ]]; then
+        [ -z "${since[$idx]}" ] && since[$idx]=$now
+        [ -z "$GPU" ] && [ $((now - since[$idx])) -ge 60 ] && GPU=$idx
+      else
+        unset "since[$idx]"
+      fi
+    done < <(nvidia-smi --query-gpu=index,memory.used,uuid --format=csv,noheader,nounits)
+  }
+  scan
   avail=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
   if [ -n "$GPU" ] && [ "$avail" -ge 250 ]; then
-    # page cache (~30 s when warm, minutes when cold); safe because the chosen GPU is re-checked right after
+    # Warm the page cache first (~30 s when warm, up to 40 min when cold). The GPU seen above is usually taken
+    # by the time a cold warm-up ends, so afterwards keep scanning (fresh 60 s idle rule) for up to 15 min and
+    # launch on the first GPU that qualifies, while the weights are still in the page cache.
     if [ "$WARM" = 1 ]; then
       t=$(date +%s)
       cat $W/transformer_ref/*.safetensors $W/text_encoder/*.safetensors $W/vae/*.safetensors \
         $W/audio_vae/*.safetensors > /dev/null
       [ $(( $(date +%s) - t )) -gt 120 ] && log "page cache was cold ($(( $(date +%s) - t ))s)"
-    fi
-    # last-second re-check of the chosen GPU (someone may have started on it since the scan)
-    m=$(nvidia-smi -i "$GPU" --query-gpu=memory.used,uuid --format=csv,noheader,nounits)
-    if [ "${m%%,*}" -ge 1000 ] || nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader | grep -q "${m##*, }"; then
-      log "GPU $GPU taken at the last second, skipping"; unset "since[$GPU]"; sleep 10; continue
+      unset since; declare -A since; t=$(date +%s); GPU=""
+      while [ -z "$GPU" ] && [ $(( $(date +%s) - t )) -lt 900 ]; do sleep 10; scan; done
+      [ -z "$GPU" ] && { log "no idle GPU within 15 min of the warm-up, retrying"; continue; }
     fi
     IFS=$'\t' read -r exp out args <<<"${JOBS[$need]}"
     lf=logs/$(basename "$SCRIPT" .py)_$(basename "$out")_gpu${GPU}_$(date +%m%d_%H%M).log

@@ -248,9 +248,9 @@ probed the guide on our 13 picked photos (`src/h3_probe.py`, `scripts/h3_probe_r
 | the first frame warped along the pokes, as a motion-reference video | no marks, but it often copies the warp's smearing |
 | no guide image, pokes described in words only (`text_struct`) | clean on 13 of 13, but no visual poke at all |
 
-No guide image is both clean and visual. The project page uses the ring guide, so H3 sees the pokes the same way
-viewers do; its Pexels run (`scripts/h3_rings_after.sh` → `results/bench/h3_rings__ref.json`,
-`results/vbench/h3_rings_p{1,4}.json`) is in progress.
+No guide image is both clean and visual. All H3 numbers use the arrow guide. The videos on the project page use
+the ring guide instead, so H3 sees the pokes the same way viewers do (`--prompt_style rings_struct`, rendered only
+for the examples shown there).
 
 ### 2. Training and validation loss
 
