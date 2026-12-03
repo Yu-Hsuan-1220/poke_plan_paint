@@ -13,6 +13,11 @@ and is injected in one of three ways (`mode`):
     "hybrid" (I3) "y" for feat, plus disp+occ (3 ch) through the zero-init Conv3d.
     "latent" (implicit; the teammate's 5B method B) no tracks: the ZipMo latent z [256,16] itself -> MLP ->
              256 extra text tokens read by every cross-attention layer (see LatentAdapter). y stays vanilla.
+    "zfeat"  (implicit, spatial) z is NOT spatially aligned (token (i,j) does not hold the motion of grid cell
+             (i,j)), so it is first put through the frozen ZipMo decoder queried at the 40x72 latent-grid cell
+             centers: its last hidden states [768] (the input of its track-output head) at each latent frame's
+             track step -> LayerNorm -> Linear 768->128 -> GELU -> zero-init Conv3d(1x2x2) added to the
+             patch-embedding output (see ZipMoFeatures, ZFeatAdapter). No explicit tracks; y stays vanilla.
 Unconditional (condition dropout / CFG): vanilla condition latent, no adapter.
 
 Latent frame f >= 1 covers video frames 4f-3..4f; with 65 frames video frame j = track step j, so latent frame f
@@ -25,7 +30,7 @@ from torch import nn
 from common import N_LAT
 
 HIDDEN = 5120  # A14B transformer width
-MODES = ("y", "add", "hybrid", "latent")
+MODES = ("y", "add", "hybrid", "latent", "zfeat")
 
 
 def latent_frame_steps(n_lat=N_LAT):
@@ -79,10 +84,11 @@ def splat_tracks(first_latent, tracks, n_lat=N_LAT):
 def build_condition(mode, cond_lat, tracks):
     """cond_lat [B,16,F,h,w] (vanilla I2V condition latent); tracks [B,h*w,64,2] or None
     -> (y [B,16,F,h,w], adapter input [B,c,F,h,w] or None). tracks=None -> unconditional.
-    mode "latent": `tracks` is the normalized ZipMo z [B,256,16] instead, passed through to the adapter."""
+    mode "latent": `tracks` is the normalized ZipMo z [B,256,16] instead, passed through to the adapter;
+    mode "zfeat": `tracks` is the ZipMo decoder features [B,F,h,w,768] (ZipMoFeatures), passed through too."""
     if tracks is None:
         return cond_lat, None
-    if mode == "latent":
+    if mode in ("latent", "zfeat"):
         return cond_lat, tracks
     feat, disp, occ = splat_tracks(cond_lat[:, :, 0], tracks, cond_lat.shape[2])
     cl = cond_lat.float()
@@ -94,7 +100,7 @@ def build_condition(mode, cond_lat, tracks):
 
 
 def adapter_channels(mode):
-    return {"y": 0, "add": 16 + 3, "hybrid": 3, "latent": 0}[mode]
+    return {"y": 0, "add": 16 + 3, "hybrid": 3, "latent": 0, "zfeat": 0}[mode]
 
 
 def zipmo_grid_pos(h=16, w=16):
@@ -130,6 +136,63 @@ class LatentAdapter(nn.Module):
         return self.mlp(self.in_proj(z.to(self.in_proj.weight.dtype)) + self.pos)
 
 
+class ZipMoFeatures:
+    """Frozen ZipMo VAE decoder as a z -> dense spatial feature extractor (mode "zfeat").
+
+    The decoder is queried at `query_pos` (normalized yx in ZipMo's frame, i.e. the original video frame) for all
+    64 track steps, exactly like decode_queries; a pre-hook on its track-output head grabs the hidden states
+    [.., 768] of every (query, step) token, which are then sampled at the latent frames' track steps."""
+
+    def __init__(self, vae):
+        self.vae = vae
+        self._h = None
+        vae.decoder.trajs_out.register_forward_pre_hook(self._grab)
+
+    def _grab(self, module, inp):
+        self._h = inp[0]
+
+    @torch.no_grad()
+    def __call__(self, z_raw, start_emb, query_pos, chunk=80, n_lat=N_LAT, T=64):
+        """z_raw [K,256,16] (denormalized); start_emb [K,S,768] (vae.img_embedder); query_pos [N,2]
+        -> features [K,N,F,768] and tracks [K,N,64,2] (both in the decoder dtype). All chunks of 80 queries (the
+        size the decoder was trained with) go through in one batched call."""
+        K, N = z_raw.shape[0], query_pos.shape[0]
+        dt = next(self.vae.parameters()).dtype
+        pad = (-N) % chunk
+        q = torch.cat([query_pos, query_pos[:1].expand(pad, -1)], 0) if pad else query_pos
+        q = q.to(z_raw.device, dt).reshape(-1, chunk, 2)
+        C = q.shape[0]
+        tracks = self.vae.decode(z_raw.to(dt).repeat_interleave(C, 0), query_pos=q.repeat(K, 1, 1),
+                                 points_per_track=T, start_emb=start_emb.to(dt).repeat_interleave(C, 0))
+        h = self._h.view(K * C, chunk, T, -1)
+        self._h = None
+        h = sample_tracks_at(h, latent_frame_steps(n_lat))  # K*C,chunk,F,768
+        h = h.reshape(K, C * chunk, n_lat, -1)[:, :N]
+        return h, tracks.reshape(K, C * chunk, T, 2)[:, :N]
+
+    def grid(self, z_raw, start_emb, query_pos, h, w):
+        """Features on the h x w latent grid (query_pos = its cell centers, row-major) -> [K,F,h,w,768]."""
+        f, _ = self(z_raw, start_emb, query_pos)
+        return f.view(f.shape[0], h, w, f.shape[2], -1).permute(0, 3, 1, 2, 4).contiguous()
+
+
+class ZFeatAdapter(nn.Module):
+    """ZipMo decoder features [B,F,h,w,768] -> LayerNorm -> Linear -> GELU -> zero-init patch-kernel Conv3d
+    -> [B,5120,F,h/2,w/2], added to the patch-embedding output."""
+
+    def __init__(self, d=768, width=128, hidden=HIDDEN, patch=(1, 2, 2)):
+        super().__init__()
+        self.norm = nn.LayerNorm(d)
+        self.inp = nn.Linear(d, width)
+        self.proj = nn.Conv3d(width, hidden, kernel_size=patch, stride=patch)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(self, f):
+        x = nn.functional.gelu(self.inp(self.norm(f.to(self.inp.weight.dtype))))
+        return self.proj(x.permute(0, 4, 1, 2, 3))
+
+
 class MotionAdapter(nn.Module):
     """Zero-init Conv3d with the patch-embedding kernel; its output is added to the patch-embedding output."""
 
@@ -142,10 +205,11 @@ class MotionAdapter(nn.Module):
             nn.init.zeros_(self.proj.weight)
             nn.init.zeros_(self.proj.bias)
         self.latent = LatentAdapter() if mode == "latent" else None
+        self.zfeat = ZFeatAdapter() if mode == "zfeat" else None
         self._x = None
 
     def attach(self, transformer):
-        if self.proj is not None:
+        if self.proj is not None or self.zfeat is not None:
             transformer.patch_embedding.register_forward_hook(self._hook)
         if self.latent is not None:
             transformer.register_forward_pre_hook(self._text_hook, with_kwargs=True)
@@ -157,6 +221,8 @@ class MotionAdapter(nn.Module):
     def _hook(self, module, inp, out):
         if self._x is None:
             return out
+        if self.zfeat is not None:
+            return out + self.zfeat(self._x).to(out.dtype)
         return out + self.proj(self._x.to(out.dtype))
 
     def _text_hook(self, module, args, kwargs):

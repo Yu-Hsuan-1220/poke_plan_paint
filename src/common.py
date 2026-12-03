@@ -202,6 +202,20 @@ def save_video(path, frames_uint8, fps=12):
     imageio.mimwrite(path, list(frames), fps=fps, quality=8, macro_block_size=1)
 
 
+def save_video_checked(path, frames_uint8, fps=12):
+    """save_video, then re-open the file: imageio's ffmpeg writer does not raise on ENOSPC (NAS quota), it leaves
+    a truncated mp4 that would count as done."""
+    import cv2
+
+    save_video(path, frames_uint8, fps)
+    cap = cv2.VideoCapture(path)
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if cap.isOpened() else 0
+    cap.release()
+    if n != len(frames_uint8):
+        os.remove(path)
+        raise IOError(f"{path}: wrote {n}/{len(frames_uint8)} frames (disk full?)")
+
+
 def draw_tracks(img_uint8, tracks, every=1, color_by_time=True):
     """img [H,W,3] uint8 numpy; tracks [N,T,2] normalized yx (crop coords) -> image with polylines."""
     import cv2

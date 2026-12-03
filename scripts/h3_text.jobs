@@ -1,0 +1,2 @@
+13	outputs/custom/h3_text	--custom --prompt_style text_struct --steps 30 --ref_edge 768
+136	outputs/bench/h3_text	--prompt_style text_struct --steps 30 --ref_edge 768 --picks_first

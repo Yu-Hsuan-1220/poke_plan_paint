@@ -16,3 +16,10 @@ userstudy/site/media/
 userstudy/data/
 annotate/site/img/
 results/vbench/smoke_*
+
+# not part of this repo: project page (own repo, poke-plan-paint), MiniMax-H3 download, old logs
+project_page/
+src/site_build.py
+third_party/MiniMax-H3/
+logs
+logs.moved/

@@ -1,0 +1,2 @@
+13	outputs/custom/h3_rings	--custom --prompt_style rings_struct --steps 30 --ref_edge 768
+136	outputs/bench/h3_rings	--prompt_style rings_struct --steps 30 --ref_edge 768 --picks_first

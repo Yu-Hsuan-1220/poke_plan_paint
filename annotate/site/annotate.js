@@ -61,9 +61,9 @@ function load(im, progress) {
   render();
 }
 
-async function next() {
+async function next(resume = false) {
   try {
-    const d = await api("next", {exclude: [...passed]});
+    const d = await api("next", {exclude: [...passed], resume});
     load(d.image, d.progress);
   } catch (e) { onError(e); }
 }
@@ -157,7 +157,13 @@ document.querySelectorAll(".skip").forEach(b => b.addEventListener("click", asyn
     next();
   } catch (e) { onError(e); }
 }));
-$("#pass").addEventListener("click", () => { if (IM) passed.add(IM.id); next(); });
+$("#pass").addEventListener("click", async () => {
+  if (IM) {
+    passed.add(IM.id);
+    try { await api("pass", {image: IM.id}); } catch (e) { onError(e); }  // kept on the server, per annotator
+  }
+  next();
+});
 
 document.addEventListener("keydown", ev => {
   if ($("#work").hidden || ev.target.matches("input, textarea") || ev.metaKey || ev.ctrlKey || ev.altKey) return;
@@ -178,7 +184,7 @@ $("#gate-form").addEventListener("submit", ev => {
   store.set("name", $("#name").value.trim());
   store.set("teamKey", $("#key").value.trim());
   $("#who").textContent = store.get("name");
-  next();
+  next(true);
 });
 $("#who").textContent = store.get("name") || "";
-if (store.get("name") && store.get("teamKey")) next(); else gate();
+if (store.get("name") && store.get("teamKey")) next(true); else gate();

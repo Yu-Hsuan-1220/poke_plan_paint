@@ -35,8 +35,8 @@ Local test: `python3 annotate/server.py --port 8766 --serve-static`, open http:/
 Enter a name and the team key once. Per image: pick the poke count, drag from a point on the object to where it
 should be after ~4 s (a click without dragging = keep this point still), save; then optionally a second set with
 another count, optionally with a short motion description in Chinese (turned into a full English prompt
-later for the text experiments), or skip the image (removes it for everyone), or pass (only for you, this time). Keys: 1-4, Z undo,
-Enter save, N pass. An image shown to one person is held for 10 min so two people don't annotate the same one.
+later for the text experiments), or skip the image (removes it for everyone), or pass (only for you: the image moves to the end of your queue, kept on the server). Keys: 1-4, Z undo,
+Enter save, N pass. Unannotated images come first, half-done ones (the 2nd set is optional) after them. An image shown to one person is held for 10 min so two people don't annotate the same one; a page reload returns to it.
 `review.html` shows every set with delete / unskip and downloads the JSON.
 
 `GET /api/export` (with the `X-Team-Key` header) returns

@@ -22,7 +22,7 @@ import torch
 
 from common import BOUNDARY, N_LAT, ROOT, T_STEPS, WanVAE, draw_tracks, grid_queries, i2v_mask, load_planner, \
     save_video, wan_path, LAT_H, LAT_W, decode_queries
-from motion_cond import MotionAdapter, build_condition
+from motion_cond import MotionAdapter, ZipMoFeatures, build_condition
 from train import SUBFOLDER
 
 
@@ -45,8 +45,9 @@ class Generator:
         from peft import LoraConfig, set_peft_model_state_dict
 
         self.dev = device
-        if reserve_gb:
-            torch.empty(int(reserve_gb * 2**30), dtype=torch.uint8, device=device)
+        # held by a live reference while loading: diffusers' from_pretrained calls empty_cache(), which drops a
+        # merely cached block (the card then looked idle to others for the whole load); freed into the cache at the end
+        hold = torch.empty(int(reserve_gb * 2**30), dtype=torch.uint8, device=device) if reserve_gb else None
         cks = [torch.load(p, map_location="cpu") for p in ckpts if p]
         self.cks = {c["expert"]: c for c in cks}
         assert len(self.cks) == len(cks), "two checkpoints for the same expert"
@@ -72,6 +73,23 @@ class Generator:
         self.text, self.neg = pe["embeds"].to(device), pe["neg_embeds"].to(device)
         self.mask = i2v_mask(device=device)[None]
         self.planner = None
+        self.fx = None
+        del hold
+
+    def load_planner(self):
+        if self.planner is None:
+            self.planner = load_planner(self.dev)
+        return self.planner
+
+    @torch.no_grad()
+    def zfeat(self, sf, z_raw, query_pos=None):
+        """--mode zfeat condition: frozen ZipMo decoder features on the 40x72 grid -> [F,40,72,768].
+        sf [1,H,W,3] in [-1,1] (the frame the planner ran on); z_raw [1,256,16] denormalized."""
+        if self.fx is None:
+            self.fx = ZipMoFeatures(self.load_planner().vae)
+        q = grid_queries(LAT_H, LAT_W) if query_pos is None else query_pos
+        emb = self.planner.vae.img_embedder(sf.to(self.dev, torch.bfloat16))
+        return self.fx.grid(z_raw.to(self.dev), emb, q, LAT_H, LAT_W)[0]
 
     def model(self, e):
         if self.on_gpu != e:
@@ -84,8 +102,7 @@ class Generator:
     @torch.no_grad()
     def plan(self, first_uint8, pokes, k=4, seed=43, steps=50):
         """-> dense tracks [k, 2880, 64, 2] at the 40x72 cell centers (crop coords)."""
-        if self.planner is None:
-            self.planner = load_planner(self.dev)
+        self.load_planner()
         sf = (first_uint8.float() / 127.5 - 1)[None].to(self.dev, torch.bfloat16).expand(k, -1, -1, -1)
         g = torch.Generator(device=self.dev).manual_seed(seed)
         z = torch.randn(k, 256, 16, device=self.dev, dtype=torch.bfloat16, generator=g)
@@ -94,18 +111,28 @@ class Generator:
                                       track_conds=pokes.to(self.dev, torch.bfloat16)[None].expand(k, -1, -1),
                                       start_frame=sf, sample_steps=steps, decode_latent=False)
             lat = self.planner.denormalize_latents(lat)
+            self.last_z = lat  # denormalized z [k,256,16], for a --mode zfeat checkpoint (zfeat())
             return decode_queries(self.planner.vae, lat, sf, grid_queries(LAT_H, LAT_W)).cpu()
 
     @torch.no_grad()
-    def generate(self, first_uint8, tracks, steps=30, shift=3.0, motion_cfg=3.0, text_cfg=3.5, seed=0, z=None):
+    def generate(self, first_uint8, tracks, steps=30, shift=3.0, motion_cfg=3.0, text_cfg=3.5, seed=0, z=None,
+                 feat=None, text=None):
         """first [H,W,3] uint8; tracks [2880,64,2] or None -> frames uint8 [65,H,W,3].
-        A --mode latent checkpoint uses z [256,16] (normalized ZipMo latent) instead of tracks."""
+        A --mode latent checkpoint uses z [256,16] (normalized ZipMo latent) instead of tracks, a --mode zfeat
+        checkpoint feat [F,40,72,768] (zfeat()); tracks=None still means unconditional.
+        text: a caption's UMT5 embedding ([n,4096] unpadded or [1,512,4096]) for a --captions checkpoint; it replaces
+        the fixed prompt in both motion-CFG branches (and the positive branch of text CFG)."""
         from diffusers import UniPCMultistepScheduler
 
+        from embed_captions import pad_embeds
+
         dev = self.dev
+        txt = self.text if text is None else (text.to(dev, torch.bfloat16) if text.dim() == 3 else pad_embeds(text, dev))
         cond_lat = self.vae.encode_i2v_condition(first_uint8)[None].float()  # 1,16,17,40,72
         if self.mode == "latent":
             tracks = z
+        elif self.mode == "zfeat":
+            tracks = None if tracks is None else feat
         y_c, ad_in = build_condition(self.mode, cond_lat, None if tracks is None else tracks[None].to(dev))
         y_u = cond_lat
         sched = UniPCMultistepScheduler.from_pretrained(wan_path(), subfolder="scheduler", flow_shift=shift)
@@ -128,10 +155,10 @@ class Generator:
             for t in sched.timesteps:
                 e = "high" if t >= BOUNDARY * 1000 else "low"
                 if e in self.cks and tracks is not None:  # motion CFG on a trained expert
-                    pc, cfg = run(e, y_c, self.text, ad_in), motion_cfg
-                    pu = run(e, y_u, self.text, None) if cfg > 1 else None
+                    pc, cfg = run(e, y_c, txt, ad_in), motion_cfg
+                    pu = run(e, y_u, txt, None) if cfg > 1 else None
                 else:  # text CFG on a vanilla expert
-                    pc, cfg = run(e, y_u, self.text, None), text_cfg
+                    pc, cfg = run(e, y_u, txt, None), text_cfg
                     pu = run(e, y_u, self.neg, None) if cfg > 1 else None
                 pred = pc if pu is None else pu + cfg * (pc - pu)
                 lat = sched.step(pred, t, lat, return_dict=False)[0]
@@ -176,7 +203,12 @@ def main():
             tracks = {"oracle": lambda: c["dec_tracks"][0].float(),
                       "planner": lambda: G.plan(c["first_frame"], pokes, k=1)[0],
                       "none": lambda: None}[cond]()
-            frames = G.generate(c["first_frame"], tracks, args.steps, args.shift, args.motion_cfg, args.text_cfg)
+            feat = None
+            if G.mode == "zfeat" and tracks is not None:
+                assert cond == "planner", "--mode zfeat: infer.py supports --cond planner / none only"
+                feat = G.zfeat((c["first_frame"].float() / 127.5 - 1)[None], G.last_z[:1])
+            frames = G.generate(c["first_frame"], tracks, args.steps, args.shift, args.motion_cfg, args.text_cfg,
+                                feat=feat)
             save_video(os.path.join(od, "video.mp4"), frames, fps=round(c["fps"]))
             cv2.imwrite(os.path.join(od, "panel.jpg"), cv2.cvtColor(panel(c["first_frame"], tracks, frames),
                                                                     cv2.COLOR_RGB2BGR))

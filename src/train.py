@@ -13,7 +13,12 @@ Transformer input (36 ch) = [x_t (16), first-frame mask (4), condition latent y 
     python src/train.py --run b0_high --mode none                       # Baseline 0: plain fine-tune, no motion
     python src/train.py --run b1_high --mode hybrid --tracks line       # Baseline 1: raw poke as a straight line
     python src/train.py --run zlat_high --mode latent                   # implicit: z itself as cross-attn tokens
---mode latent reads the z of each clip from <clips>_z.pt (src/prep_z.py), the same 3 z that dec_tracks decodes.
+    python src/train.py --run zfeat_high --mode zfeat                   # implicit: frozen ZipMo decoder features
+    python src/train.py --run cap_high --mode hybrid --captions data/captions/openvid_action_embeds.pt
+                                                                        # + per-clip action caption (fixed prompt
+                                                                        #   with prob. --cap_drop)
+--mode latent / zfeat read the z of each clip from <clips>_z.pt (src/prep_z.py), the same 3 z that dec_tracks
+decodes. zfeat also needs the original first frame (<windows>/<id>/frames.mp4) for the ZipMo image embedding.
 """
 
 import argparse
@@ -27,8 +32,9 @@ import time
 import torch
 from peft import LoraConfig, get_peft_model_state_dict
 
-from common import BOUNDARY, LAT_H, LAT_W, ROOT, grid_queries, i2v_mask, wan_path
-from motion_cond import MODES, MotionAdapter, build_condition, clip_poke, line_tracks
+from common import BOUNDARY, LAT_H, LAT_W, ROOT, crop_to_orig, denormalize_z, grid_queries, i2v_mask, wan_path
+from motion_cond import MODES, MotionAdapter, ZipMoFeatures, build_condition, clip_poke, line_tracks
+from embed_captions import pad_embeds
 
 SUBFOLDER = {"high": "transformer", "low": "transformer_2"}
 
@@ -52,7 +58,36 @@ def sigma_range(expert):
 GRID = grid_queries(LAT_H, LAT_W)
 
 
-def load_batch(files, device, mode, cond_drop, track_src="zipmo", zbank=None):
+class ZFeatSource:
+    """mode zfeat: a clip's z_gt -> frozen ZipMo decoder features on the 40x72 latent grid [1,F,40,72,768].
+    The decoder works in the original frame, so the grid cell centers are mapped crop -> original coords and the
+    image embedding is taken from the original first frame (as prep_koala.py did for dec_tracks)."""
+
+    def __init__(self, windows, device):
+        from common import load_planner
+
+        self.vae = load_planner("cpu", torch.bfloat16).vae.to(device)
+        self.fx = ZipMoFeatures(self.vae)
+        self.windows, self.device, self.emb = windows, device, {}
+
+    @torch.no_grad()
+    def start_emb(self, cid):
+        if cid not in self.emb:  # cached on the CPU: 1950 x [256,768] bf16 ~ 0.8 GB
+            import decord
+
+            fr = decord.VideoReader(os.path.join(self.windows, cid, "frames.mp4"))[0]
+            fr = fr if isinstance(fr, torch.Tensor) else torch.from_numpy(fr.asnumpy())
+            sf = (fr.float() / 127.5 - 1)[None].to(self.device, torch.bfloat16)
+            self.emb[cid] = self.vae.img_embedder(sf).cpu()
+        return self.emb[cid].to(self.device)
+
+    def __call__(self, d, z):
+        """d = clip dict, z = one normalized z [256,16] -> features [1,F,40,72,768] (bf16)."""
+        q = crop_to_orig(GRID, d["box"], d["hw"])
+        return self.fx.grid(denormalize_z(z)[None].to(self.device), self.start_emb(d["id"]), q, LAT_H, LAT_W)
+
+
+def load_batch(files, device, mode, cond_drop, track_src="zipmo", zbank=None, zsrc=None):
     d = torch.load(random.choice(files), map_location="cpu")
     x0 = d["latents"][None].to(device).float()  # 1,16,17,40,72
     cond_lat = d["cond_lat"][None].to(device).float()
@@ -61,6 +96,9 @@ def load_batch(files, device, mode, cond_drop, track_src="zipmo", zbank=None):
         if mode == "latent":  # normalized ZipMo z [1,256,16] instead of tracks
             z = zbank[d["id"]]
             tracks = z[random.randrange(z.shape[0])][None].to(device).float()
+        elif mode == "zfeat":  # frozen ZipMo decoder features of one z_gt
+            z = zbank[d["id"]]
+            tracks = zsrc(d, z[random.randrange(z.shape[0])])
         elif track_src == "line":  # Baseline 1: one poke from the clip's own motion, drawn as a straight line
             poke = clip_poke(d["tracks"], d["vis"], d["conf"], top_frac=0.05)
             tracks = line_tracks(poke, GRID)[None].to(device)
@@ -100,11 +138,17 @@ def main():
                     help="y = I1, add = I2, hybrid = I3, none = Baseline 0 (LoRA only)")
     ap.add_argument("--tracks", choices=["zipmo", "line"], default="zipmo",
                     help="zipmo = dense tracks decoded from z_gt (main); line = Baseline 1 (raw poke as a straight line)")
+    ap.add_argument("--windows", default="data/openvid_clean_set/windows",
+                    help="--mode zfeat: <windows>/<clip id>/frames.mp4 holds the original first frame")
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--adapter_lr", type=float, default=1e-4)
     ap.add_argument("--lora_rank", type=int, default=32)
     ap.add_argument("--cond_drop", type=float, default=0.1)
+    ap.add_argument("--captions", default=None,
+                    help="per-clip caption embeddings (src/embed_captions.py); default: one fixed prompt for all clips")
+    ap.add_argument("--cap_drop", type=float, default=0.2,
+                    help="--captions: probability of the fixed prompt instead of the clip's caption")
     ap.add_argument("--max_clips", type=int, default=None, help="use only the first n clips (overfit test)")
     ap.add_argument("--save_every", type=int, default=250)
     ap.add_argument("--seed", type=int, default=0)
@@ -142,8 +186,15 @@ def main():
         assert not res.unexpected_keys and not [k for k in res.missing_keys if "lora" in k], res
         ad.load_state_dict(resume["adapter"])
         print(f"resumed from step {start - 1}", flush=True)
-    zbank = torch.load(args.clips.rstrip("/") + "_z.pt") if args.mode == "latent" else None
+    zbank = torch.load(args.clips.rstrip("/") + "_z.pt") if args.mode in ("latent", "zfeat") else None
+    zsrc = ZFeatSource(args.windows, dev) if args.mode == "zfeat" else None
     text = torch.load("data/prompt_embeds.pt")["embeds"].to(dev)  # 1,512,4096
+    caps = torch.load(args.captions)["embeds"] if args.captions else None  # clip id -> [n,4096] (unpadded)
+    if caps is not None:
+        miss = [f for f in files if os.path.basename(f)[:-3] not in caps]
+        assert len(miss) < 0.01 * len(files), f"{len(miss)} clips without a caption, e.g. {miss[:3]}"
+        print(f"captions: {len(caps)} ({len(miss)} train clips missing -> fixed prompt), cap_drop {args.cap_drop}",
+              flush=True)
     mask = i2v_mask(device=dev)[None]  # 1,4,17,40,72
 
     lora_params = [p for p in tr.parameters() if p.requires_grad]
@@ -176,14 +227,18 @@ def main():
             pending.clear()
     t0, ema = time.time(), None
     for step in range(start, args.steps + 1):
-        cid, x0, y, ad_in, has_cond = load_batch(files, dev, args.mode, args.cond_drop, args.tracks, zbank)
+        cid, x0, y, ad_in, has_cond = load_batch(files, dev, args.mode, args.cond_drop, args.tracks, zbank, zsrc)
+        if caps is not None and cid in caps and random.random() >= args.cap_drop:
+            ehs = pad_embeds(caps[cid], dev)
+        else:
+            ehs = text
         sigma = lo + (hi - lo) * torch.rand((), device=dev)
         noise = torch.randn_like(x0)
         xt = (1 - sigma) * x0 + sigma * noise
         inp = torch.cat([xt, mask, y.float()], dim=1)
         ad.set(ad_in)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            pred = tr(hidden_states=inp.bfloat16(), timestep=(sigma * 1000)[None], encoder_hidden_states=text,
+            pred = tr(hidden_states=inp.bfloat16(), timestep=(sigma * 1000)[None], encoder_hidden_states=ehs,
                       return_dict=False)[0]
         loss = ((pred.float() - (noise - x0)) ** 2).mean()
         opt.zero_grad(set_to_none=True)
@@ -202,7 +257,7 @@ def main():
                                      f"peak {torch.cuda.max_memory_allocated() / 2**30:.1f}GB", flush=True))
         if step % args.save_every == 0 or step == args.steps:
             ck = {"lora": get_peft_model_state_dict(tr), "adapter": ad.state_dict(), "mode": args.mode,
-                  "tracks": args.tracks,
+                  "tracks": args.tracks, "captions": args.captions, "cap_drop": args.cap_drop,
                   "expert": args.expert, "lora_rank": args.lora_rank, "step": step}
             path, last = os.path.join(out_dir, f"ckpt_{step:05d}.pt"), os.path.join(out_dir, "ckpt_last.pt")
 

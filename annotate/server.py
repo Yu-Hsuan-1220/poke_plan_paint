@@ -31,7 +31,7 @@ HOLD_S = 600
 MAX_SETS = 2
 
 LOCK = threading.Lock()
-S = {"images": {}, "images_mtime": 0, "annots": {}, "skips": {}, "holds": {}}
+S = {"images": {}, "images_mtime": 0, "annots": {}, "skips": {}, "holds": {}, "passes": {}}
 CFG = {}
 
 
@@ -61,6 +61,8 @@ def apply(ev):
         S["skips"][ev["image"]] = ev
     elif ev["type"] == "unskip":
         S["skips"].pop(ev["image"], None)
+    elif ev["type"] == "pass":  # one annotator's "later": the image goes to the end of their queue
+        S["passes"].setdefault(ev["annotator"], set()).add(ev["image"])
 
 
 def sets_of(iid):
@@ -76,13 +78,19 @@ def public_image(iid):
                      for a in sets_of(iid)]}
 
 
-def next_image(who, exclude):
-    """open images: not skipped, < MAX_SETS sets, not held by someone else. Half-done images first."""
+def next_image(who, exclude, resume=False):
+    """open images: not skipped, < MAX_SETS sets, not held by someone else.
+    Order: (resume only) the image this annotator is holding, i.e. a page reload returns to it; then images
+    with no set yet; then half-done ones (the 2nd set is optional); images this annotator passed come last.
+    Otherwise the annotator's own holds are released (they moved on)."""
     now, ims = time.time(), images()
     S["holds"] = {k: v for k, v in S["holds"].items() if now - v[1] < HOLD_S}
+    if not resume:
+        S["holds"] = {k: v for k, v in S["holds"].items() if v[0] != who}
+    mine = S["passes"].get(who, set()) | exclude
     cand = []
     for iid in ims:
-        if iid in S["skips"] or iid in exclude:
+        if iid in S["skips"]:
             continue
         n = len(sets_of(iid))
         if n >= MAX_SETS:
@@ -90,10 +98,10 @@ def next_image(who, exclude):
         h = S["holds"].get(iid)
         if h and h[0] != who:
             continue
-        cand.append((-n, random.random(), iid))
+        cand.append((not (h and h[0] == who), iid in mine, n > 0, random.random(), iid))
     if not cand:
         return None
-    iid = min(cand)[2]
+    iid = min(cand)[-1]
     S["holds"][iid] = (who, now)
     return iid
 
@@ -179,7 +187,7 @@ class Handler(SimpleHTTPRequestHandler):
             iid = b.get("image")
             if u.path == "/api/next":
                 ex = set(b.get("exclude", [])) if isinstance(b.get("exclude"), list) else set()
-                nid = next_image(who, ex)
+                nid = next_image(who, ex, bool(b.get("resume")))
                 return self.send(200, {"image": public_image(nid) if nid else None, "progress": progress()})
             if u.path == "/api/get" and iid in ims:
                 return self.send(200, {"image": public_image(iid), "progress": progress()})
@@ -211,6 +219,10 @@ class Handler(SimpleHTTPRequestHandler):
                 log({"type": "skip", "image": iid, "annotator": who, "reason": str(b.get("reason", ""))[:60]})
                 S["holds"].pop(iid, None)
                 return self.send(200, {"ok": True, "progress": progress()})
+            if u.path == "/api/pass":
+                log({"type": "pass", "image": iid, "annotator": who})
+                S["holds"].pop(iid, None)
+                return self.send(200, {"ok": True})
             if u.path == "/api/unskip":
                 log({"type": "unskip", "image": iid, "annotator": who})
                 return self.send(200, {"ok": True, "progress": progress()})

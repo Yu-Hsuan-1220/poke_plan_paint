@@ -18,6 +18,9 @@ none (Baseline 0 / vanilla). Data: data/raw/pexels_official (gt_tracks.pt + pexe
     python src/bench_pexels.py eval outputs/bench/<run>/planner/p1 outputs/bench/<run>/planner/p4 \
         --out results/bench/<run>__planner.json
     python src/bench_pexels.py static --out results/bench/static.json
+A caption-conditioned checkpoint (train.py --captions) can be rendered with each clip's caption
+(--captions data/captions/pexels_action_embeds.pt) or, without --captions, with the fixed prompt. Several render
+workers on different GPUs can share one --out (claim files, as in h3_ref.py).
 """
 
 import argparse
@@ -30,7 +33,7 @@ import numpy as np
 import torch
 
 from common import H, LAT_H, LAT_W, ROOT, T_STEPS, W, crop_box, crop_to_orig, decode_queries, grid_queries, \
-    orig_to_crop, save_video
+    orig_to_crop, save_video_checked
 
 RAW = "data/raw/pexels_official"
 BENCH = "data/bench_pexels"
@@ -66,15 +69,21 @@ def cmd_prep(args):
 
 # ---------------------------------------------------------------- render
 def cmd_render(args):
+    from h3_ref import claim, clean_stale_claims
     from infer import Generator
     from motion_cond import line_tracks
-    from common import load_planner
+    from vis_tracks import track_video
 
+    os.makedirs(args.out, exist_ok=True)
+    clean_stale_claims(args.out)
+    caps = torch.load(args.captions)["embeds"] if args.captions else None
     G = Generator(args.ckpt)
     dev = G.dev
     q = grid_queries(LAT_H, LAT_W)
-    planner = load_planner(dev) if args.cond in ("planner", "oracle") else None
+    planner = G.load_planner() if args.cond in ("planner", "oracle") else None
     files = sorted(glob.glob(os.path.join(BENCH, "*.pt")))[:args.n]
+    if args.reverse:  # a 2nd process on another GPU works from the end; finished clips are skipped
+        files = files[::-1]
     pokes_dep = args.cond in ("planner", "line")
     for f in files:
         c = torch.load(f, map_location="cpu")
@@ -84,8 +93,14 @@ def cmd_render(args):
             out = os.path.join(args.out, args.cond, f"p{n}" if pokes_dep else "all", c["id"])
             if os.path.exists(os.path.join(out, f"k{args.K - 1}", "video.mp4")):
                 continue
+            os.makedirs(out, exist_ok=True)
+            if not claim(out):
+                continue  # another worker has it
+            if os.path.exists(os.path.join(out, f"k{args.K - 1}", "video.mp4")):
+                os.remove(os.path.join(out, ".claim"))
+                continue
             pokes = make_poke(g[:max(n, 1), 0], g[:max(n, 1), -1])
-            extra, zs = {}, [None] * args.K
+            extra, zs, zraw = {}, [None] * args.K, None
             if args.cond == "planner":
                 gen = torch.Generator(device=dev).manual_seed(OFFICIAL_SEED)
                 z = torch.randn(args.K, 256, 16, device=dev, dtype=torch.bfloat16, generator=gen)
@@ -96,6 +111,7 @@ def cmd_render(args):
                                          start_frame=sfk, sample_steps=50, decode_latent=False)
                     zs = lat.float().cpu()  # normalized z, what a --mode latent model reads
                     lat = planner.denormalize_latents(lat)
+                    zraw = lat
                     dec = decode_queries(planner.vae, lat, sfk, q.to(dev)).float().cpu()  # K,2880,64,2
                     at_gt = decode_queries(planner.vae, lat, sfk, g[:, 0].to(dev)).float().cpu()  # K,40,64,2
                 extra["zipmo_tracks"] = crop_to_orig(at_gt, c["box"], c["hw"])
@@ -107,20 +123,30 @@ def cmd_render(args):
                     zr = planner.vae.encode(g[None].to(dev).bfloat16(), start_frame=sf).mean
                     dec = decode_queries(planner.vae, zr, sf, q.to(dev))[0].float().cpu()
                     zs = planner.normalize_latents(zr).float().cpu().expand(args.K, -1, -1)
+                    zraw = zr.expand(args.K, -1, -1)
                 conds = [dec] * args.K
             else:
                 conds = [None] * args.K
+            if extra:  # before the videos: the last video.mp4 marks the clip done
+                torch.save(extra, os.path.join(out, "extra.pt"))
             for k, tracks in enumerate(conds):
+                feat = G.zfeat(sf, zraw[k:k + 1]) if G.mode == "zfeat" and zraw is not None else None
                 frames = G.generate(first, tracks, args.steps, args.shift, args.motion_cfg, args.text_cfg, seed=k,
-                                    z=None if zs[k] is None else zs[k])
+                                    z=None if zs[k] is None else zs[k], feat=feat,
+                                    text=None if caps is None else caps[c["id"]])
                 od = os.path.join(out, f"k{k}")
                 os.makedirs(od, exist_ok=True)
-                save_video(os.path.join(od, "video.mp4"), frames, fps=round(c["fps"]))
+                if tracks is not None:  # ZipMo plan vs generated video, side by side (vis_tracks.py)
+                    plan = (orig_to_crop(extra["zipmo_tracks"][k, :n], c["box"], c["hw"])
+                            if "zipmo_tracks" in extra and n else None)
+                    save_video_checked(os.path.join(od, "video_tracks.mp4"),
+                                       track_video(frames, tracks, pokes if pokes_dep else None, plan),
+                                       fps=round(c["fps"]))
                 torch.save({"pokes": pokes, "tracks": None if tracks is None else tracks.half(),
                             "z": None if zs[k] is None else zs[k],
                             "args": {**vars(args), "clip": f, "k": k}}, os.path.join(od, "cond.pt"))
-            if extra:
-                torch.save(extra, os.path.join(out, "extra.pt"))
+                save_video_checked(os.path.join(od, "video.mp4"), frames, fps=round(c["fps"]))  # last: marks k done
+            os.remove(os.path.join(out, ".claim"))
             print(f"{c['id']} [{args.cond} n={n}] K={args.K} | peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB",
                   flush=True)
 
@@ -258,6 +284,8 @@ def main():
     r.add_argument("--motion_cfg", type=float, default=3.0)
     r.add_argument("--text_cfg", type=float, default=3.5)
     r.add_argument("--out", required=True)
+    r.add_argument("--reverse", action="store_true", help="render clips last-to-first (to split work across GPUs)")
+    r.add_argument("--captions", default=None, help="per-clip caption embeddings for a --captions checkpoint")
     e = sub.add_parser("eval")
     e.add_argument("dirs", nargs="+", help="<out>/<cond>/p1 ... or <out>/<cond>/all")
     e.add_argument("--n_pokes", type=int, nargs="+", default=[1, 4], help="EPE settings for poke-free conds")

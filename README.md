@@ -19,6 +19,10 @@ first frame + pokes ──► ZipMo sparse planner (frozen) ──► motion lat
             Wan2.2-I2V-A14B (both experts: LoRA r32 + zero-init motion adapter) ──► 65 frames, 320×576
 ```
 
+**Project page: <https://yu-hsuan-1220.github.io/poke-plan-paint/>** (videos, baseline comparison, results). "Ours" on
+the page is the [caption model](#action-captions-caption-model): Main trained and run with a short per-clip action
+caption instead of the fixed prompt.
+
 - [Method](#method)
 - [Experimental setup](#experimental-setup)
 - [Results](#results): [Pexels benchmark](#1-pexels-benchmark-68-clips) · [Training and validation loss](#2-training-and-validation-loss) · [Qualitative](#3-qualitative-results) · [User study](#4-user-study)
@@ -77,8 +81,27 @@ See `src/train.py`.
   - LoRA r32 (α 32) on `to_q/k/v/out` of every attention layer, plus the motion adapter; lr 1e-4 for both.
   - Condition dropout 0.1, so motion CFG works at inference.
   - Fixed prompt: "A realistic video shot with a static camera. The objects in the scene move naturally."
+    The caption model replaces it with each clip's action caption (next section).
 - **Cost**: about 18 s/step and 35.5 GB peak on an RTX A6000 (48 GB). One expert takes about 20 hours; a
   checkpoint is 210 MB.
+
+### Action captions (caption model)
+
+Main ignores the text: every clip gets the same fixed prompt. The caption model is trained from scratch with the
+same recipe, but each clip's prompt is a one-sentence **action caption** (`--captions`), replaced by the fixed prompt
+with probability 0.2 (`--cap_drop`) so the model also works without one.
+
+- **What a caption says**: the subject and what it does, e.g. "The cow in the background walks to the left while the
+  lying cow in the foreground stands up". No appearance, background, first or last frame: at inference only the
+  first frame and the pokes exist, so a caption should be something a user could write from them.
+- **Training captions** (`src/caption_gemini.py`): Gemini 3.6 Flash sees the 65 cropped frames of the clip (as a
+  4 fps video) and the first frame with the clip's poke drawn as an arrow. 2000 clips (1950 train + 50 held out);
+  86 captions with color words were rewritten by a second text-only request. Cost about US$3.6.
+- **Pexels benchmark captions**: written the same way from the GT clips, so the caption-model numbers are an upper
+  bound for captions a user would write.
+- **Our photos** (`src/caption_custom.py`): the annotators' short Chinese motion notes, turned into captions in the
+  training style by Gemini (it sees the first frame with the numbered pokes, the note and 10 example captions).
+- `src/embed_captions.py` caches the UMT5 embeddings; `infer.Generator.generate(text=...)` takes one.
 
 ### Inference
 
@@ -117,8 +140,12 @@ dropout 0.1.
 | B0 | the same fine-tuning without any motion (`--mode none`) | does the gain come just from fine-tuning on OpenVid? |
 | B1 | no ZipMo: points within radius 0.12 of a poke's start move along a straight line at constant speed, all other points stay still; same hybrid injection (`--tracks line`) | is ZipMo's planning needed? |
 | zlat | no tracks: `z` goes through an MLP into 256 tokens appended to the text tokens for cross-attention (`--mode latent`; port of the teammate's 5B method B, with positions initialized from sin/cos codes of ZipMo's 16×16 grid) | is an implicit z condition enough? |
+| zfeat | no explicit tracks: the frozen ZipMo decoder, queried at every latent-grid cell, gives its last hidden state (768-d) at each latent frame → LayerNorm → Linear 768→128 → GELU → zero-init Conv3d added to the patch embedding (`--mode zfeat`) | is a spatially aligned implicit condition enough? |
+| **Caption model** | Main + a per-clip action caption instead of the fixed prompt (`--captions`); "Ours" on the project page | does saying what moves help? |
+| MiniMax-H3 | zero-shot, no fine-tuning: [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) Ref2VA with the first frame plus a copy with the pokes drawn on it, and a prompt explaining the drawing (`src/h3_ref.py`) | can a reference-to-video model follow pokes drawn on an image? |
 
-Two upper-bound references: Main and zlat with the **oracle z**, i.e. the `z` encoded from the 40 GT tracks.
+Upper-bound references: Main, zlat and the caption model with the **oracle z**, i.e. the `z` encoded from the 40
+GT tracks.
 
 ### Metrics
 
@@ -147,8 +174,13 @@ See `src/bench_pexels.py` and `src/vbench_eval.py`.
 | B0: fine-tune, no motion | 24.89 | +16.0 [+10.6, +21.8]* | 22.41 | +13.6 [+8.3, +18.8]* | 184.4 |
 | B1: straight-line poke | 23.94 | +15.1 [+9.6, +20.8]* | 18.91 | +10.1 [+5.4, +14.8]* | 156.7 |
 | zlat: z as cross-attn tokens | 26.59 | +17.7 [+10.3, +27.6]* | 21.89 | +13.1 [+7.9, +18.2]* | 405.6 |
-| **Main: hybrid + ZipMo planner** | **8.89** | — | **8.79** | — | **94.2** |
+| zfeat: ZipMo decoder features | 23.43 | +14.5 [+9.8, +19.6]* | 20.20 | +11.4 [+7.1, +15.7]* | 97.5 |
+| MiniMax-H3, arrow guide (zero-shot) | 24.57 | +15.7 [+9.4, +23.2]* | 19.13 | +10.3 [+5.1, +15.4]* | 110.0 |
+| **Main: hybrid + ZipMo planner** | **8.89** | — | **8.79** | — | 94.2 |
+| **Caption model + caption** | 10.22 | +1.3 [−0.6, +3.5] | **8.25** | −0.5 [−4.0, +2.2] | **86.4** |
+| Caption model + fixed prompt | 10.72 | +1.8 [−1.5, +5.9] | 8.38 | −0.4 [−4.5, +3.7] | 91.0 |
 | *Main + oracle z (upper bound)* | 7.36 | −1.5 [−4.7, +1.5] | 6.91 | −1.9 [−5.6, +1.1] | 35.1 |
+| *Caption model + caption + oracle z* | 8.15 | −0.7 [−3.7, +2.3] | 6.54 | −2.2 [−5.8, +0.4] | 29.0 |
 | *zlat + oracle z (upper bound)* | 26.21 | +17.3* | 21.07 | +12.3* | 395.0 |
 | *Static video (first frame repeated)* | 19.56 | +10.7* | 16.30 | +7.5* | 85.5 |
 | *ZipMo planner tracks alone (no video model)* | 0.99 | −7.9* | 0.60 | −8.2* | 56.3 |
@@ -163,6 +195,8 @@ different from Main)
 | B1 | 0.662 | 0.937 | 0.949 | 0.961 | 0.490 | 64.42 |
 | zlat | 0.544 | 0.955* | 0.964* | 0.976* | 0.504 | 65.02 |
 | **Main** | 0.544 | 0.931 | 0.954 | 0.956 | 0.495 | 65.39 |
+| **Caption model + caption** | 0.441 | 0.947* | 0.961* | 0.969* | 0.499 | 64.97 |
+| Caption model + fixed prompt | 0.603 | 0.934 | 0.956 | 0.965 | 0.494 | 65.20 |
 | *Real video (GT)* | 0.382* | 0.963* | 0.974* | 0.982* | 0.521* | 65.44 |
 
 The 1-poke tables, all metrics and every CI are in [results/summary.md](results/summary.md). Raw numbers:
@@ -184,6 +218,39 @@ The 1-poke tables, all metrics and every CI are in [results/summary.md](results/
   video moves: B0 moves least (dynamic 0.32) and is the most consistent. Main is about 0.01–0.03 below B0 on
   consistency, not significantly different on imaging quality (4 pokes), and 0.017 lower on aesthetic quality.
   These numbers alone cannot say whether the videos look real, hence the [user study](#4-user-study).
+- **The caption model ties Main on motion** (every EPE CI includes 0) and is **significantly more consistent**
+  (subject, background, i2v-subject), while moving less, closer to real video's dynamic degree. Run with the fixed
+  prompt it is about the same as Main, so the gain comes from the caption at inference. Against the original Wan2.2
+  it shows no significant change in 5 of 7 VBench scores, aesthetic and imaging included; only i2v-subject /
+  i2v-background (similarity to the first frame) drop, by under 1% (−0.009 / −0.007), as expected when the pokes
+  move things away from where they start.
+- **Given the real motion, the video model reproduces it.** With the oracle z the caption model's MSE over all 40
+  tracks falls from 86.4 to 29.0 (4 pokes; paired difference −57.4 [−82.1, −36.7], better on 94% of the clips). The
+  renderer follows the motion code it is given; the remaining gap is the planner guessing the motion the pokes leave
+  open.
+- **zfeat does not learn either.** Feeding the frozen ZipMo decoder's spatially aligned features instead of explicit
+  tracks leaves EPE at 20.2, and its validation loss is the same with or without the condition (table below).
+- **MiniMax-H3 does not follow drawn pokes.** Its EPE (19.1) is no better than a static video (16.3), and it copies
+  the drawn marks into the video (next subsection).
+
+#### MiniMax-H3 and drawn pokes
+
+MiniMax-H3 Ref2VA takes reference images and a structured prompt (`src/h3_ref.py`, 960×544, 124 frames at 24 fps,
+resized and resampled to 576×320 / 65 frames for scoring). `<Picture 1>` is the clean first frame, `<Picture 2>` the
+same frame with the pokes drawn on it, and the prompt says the drawing is a motion guide that must not appear. We
+probed the guide on our 13 picked photos (`src/h3_probe.py`, `scripts/h3_probe_round*.sh`):
+
+| Guide | Marks in the video? |
+|---|---|
+| red arrows (benchmark numbers above) | yes, most scenes |
+| green start / red end rings, structured prompt (`--prompt_style rings_struct`) | yes on 10 of 13; on the cows with all 4 seeds tried, so it depends on the scene, not on luck |
+| black motion map | H3 cuts to the map |
+| the first frame warped along the pokes, as a motion-reference video | no marks, but it often copies the warp's smearing |
+| no guide image, pokes described in words only (`text_struct`) | clean on 13 of 13, but no visual poke at all |
+
+No guide image is both clean and visual. The project page uses the ring guide, so H3 sees the pokes the same way
+viewers do; its Pexels run (`scripts/h3_rings_after.sh` → `results/bench/h3_rings__ref.json`,
+`results/vbench/h3_rings_p{1,4}.json`) is in progress.
 
 ### 2. Training and validation loss
 
@@ -211,23 +278,29 @@ steps; step 0 is the original Wan2.2. Dashed lines are the same model with the c
 | B0 | 0.1114 (−1.5%) | — | 0.0728 (−2.2%) | — |
 | B1 | 0.1161 (+2.6%) | +3.0% | 0.0743 (−0.2%) | +0.9% |
 | zlat | 0.1108 (−2.0%) | +0.7% | 0.0728 (−2.2%) | +0.1% |
+| zfeat | 0.1131 (0.0%) | +1.1% | 0.0734 (−1.3%) | +0.7% |
 
 - **Only Main actually uses the motion condition on unseen videos.** Without the condition its loss goes back to
   the base level, and the benefit of the condition grows steadily from 4% at step 1000 to 14% at step 4000, with
   no sign of overfitting. Main learns motion information that generalizes, not just how to match the condition
   on training clips.
-- B1's straight-line condition hurts on held-out clips; zlat is the same with or without z.
+- B1's straight-line condition hurts on held-out clips; zlat and zfeat are the same with or without z.
 - **The low-noise expert hardly needs the motion condition**: all methods are within 2%, and the condition even
   has a small but consistent negative effect. By σ < 0.9 the motion is largely decided.
 
 ### 3. Qualitative results
 
-> 🚧 **To do**: videos will be picked later and placed in `assets/` (GIF / mp4), using our own annotated input
-> photos (see [annotate/](annotate/)) and Pexels clips.
+All videos are on the **[project page](https://yu-hsuan-1220.github.io/poke-plan-paint/)**: a 4-way comparison
+(Vanilla Wan2.2 / B1 / MiniMax-H3 / ours), a gallery of our results and the oracle / VBench numbers.
 
-| Input + pokes | Vanilla | B0 | B1 | zlat | **Main** |
-|---|---|---|---|---|---|
-| *(placeholder)* | | | | | |
+- **Inputs**: 22 picked examples, 13 of our own Wikimedia Commons photos with poke sets drawn on the
+  [annotation site](annotate/) and 9 Pexels benchmark clips. The picks are in
+  `/project2/YuHsuanLee/poke_to_video_out/selected_{A,B}.csv` (parsed by `src/qual_select.py`).
+- **Ours** = the caption model with its caption. Our photos were rendered with K = 5 ZipMo plans per poke set
+  (`src/render_custom.py`) and the best one picked; every baseline uses the same render seed and the fixed prompt
+  (`src/render_baselines_custom.py`; MiniMax-H3 via `src/h3_ref.py --custom`).
+- `src/qual_compose.py` writes a labelled 2×4 grid per example to `outputs/qual/<id>/compare.mp4`;
+  `src/vis_tracks.py` draws the ZipMo plan next to the generated video.
 
 ### 4. User study
 
@@ -250,18 +323,25 @@ Main's win rate with a Wilson 95% CI and an exact binomial test.
    from 19–25 px (B0 / B1) to about 9 px, close to the oracle upper bound. The validation loss confirms that the
    model really uses the condition on held-out videos.
 2. **The planning step matters**: with the same injection, straight-line pokes (B1) do much worse.
-3. **The implicit z condition (zlat) does not learn**: with the same training budget, the model ignores the z
-   tokens in cross-attention entirely.
+3. **Implicit z conditions do not learn**: with the same training budget, zlat ignores the z tokens in
+   cross-attention entirely, and zfeat (spatially aligned ZipMo decoder features) does not use them either.
+   Explicit tracks are what make the condition usable.
 4. **The motion condition only helps the high-noise expert.** Dropping it from the low-noise expert is worth
    trying; that experiment has not been run.
-5. **Still open**: VBench consistency cannot tell "moves more" from "lower quality"; Main's realism will be judged
-   by the user study.
+5. **An action caption helps quality, not motion**: the caption model matches Main's EPE and is significantly more
+   consistent, with no significant loss against the original Wan2.2 apart from < 1% on the two first-frame
+   similarity scores. With the oracle z it reproduces the real motion of the whole scene (MSE 86 → 29).
+6. **A zero-shot reference-to-video model cannot take pokes as drawings**: MiniMax-H3 does not follow them and
+   copies the marks into the video.
+7. **Still open**: VBench consistency cannot tell "moves more" from "lower quality"; realism will be judged by the
+   user study.
 
 **Limitations and next steps**
 
 - The quantitative evaluation has only 68 clips, with one video per setting (K = 1).
-- The prompt is fixed during training, so the text condition is unused. Next experiments: a prompt-only baseline,
-  and prompt + our method.
+- The benchmark captions were written from the GT videos, so the caption model's numbers are an upper bound.
+- No baseline was trained with captions, so the baselines get the fixed prompt; a prompt-only baseline is still
+  missing.
 - Possible ablations: zlat with zero / random z; no condition on the low expert at inference.
 
 ---
@@ -319,6 +399,21 @@ for e in high low; do
   python src/train.py --run openvid_b0_$e     --expert $e --mode none   $C              # B0
   python src/train.py --run openvid_b1_$e     --expert $e --mode hybrid --tracks line $C  # B1
   python src/train.py --run openvid_zlat_$e   --expert $e --mode latent $C              # zlat
+  python src/train.py --run openvid_zfeat_$e  --expert $e --mode zfeat  $C              # zfeat
+done
+```
+
+Caption model: write the captions (Gemini API key needed; `--budget_usd` caps the spending), embed them, train:
+
+```bash
+export GEMINI_API_KEY=...
+python src/caption_gemini.py --out data/captions/openvid_action.jsonl          # training + held-out clips
+python src/caption_gemini.py --clips data/bench_pexels --out data/captions/pexels_action.jsonl
+python src/embed_captions.py data/captions/openvid_action.jsonl                # -> *_embeds.pt
+python src/embed_captions.py data/captions/pexels_action.jsonl
+for e in high low; do
+  python src/train.py --run openvid_cap_$e --expert $e --mode hybrid $C \
+      --captions data/captions/openvid_action_embeds.pt                          # --cap_drop 0.2 by default
 done
 ```
 
@@ -341,6 +436,21 @@ python src/bench_pexels.py render --ckpt $(ck b1)     --cond line    --out outpu
 python src/bench_pexels.py render --ckpt $(ck zlat)   --cond planner --out outputs/bench/zlat
 python src/bench_pexels.py render --ckpt $(ck zlat)   --cond oracle  --out outputs/bench/zlat
 python src/bench_pexels.py render                     --cond none    --out outputs/bench/vanilla
+python src/bench_pexels.py render --ckpt $(ck zfeat)  --cond planner --out outputs/bench/zfeat
+CAP="--captions data/captions/pexels_action_embeds.pt"
+python src/bench_pexels.py render --ckpt $(ck cap) --cond planner --out outputs/bench/cap_text $CAP
+python src/bench_pexels.py render --ckpt $(ck cap) --cond oracle  --out outputs/bench/cap_text $CAP
+python src/bench_pexels.py render --ckpt $(ck cap) --cond planner --out outputs/bench/cap_fixed   # fixed prompt
+```
+
+MiniMax-H3 runs in its own environment: diffusers with the MiniMax-H3 modular pipeline and the weights of
+[MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) (the path is `WEIGHTS` in `src/h3_ref.py`). It
+needs about 250 GB of free host RAM per worker (weights are streamed to the GPU) and takes about 15 minutes per
+video at 50 steps, 11 at 30:
+
+```bash
+python src/h3_ref.py --out outputs/bench/h3_ref --ref_edge 768                    # arrow guide, 50 steps (table above)
+python src/h3_ref.py --out outputs/bench/h3_rings --prompt_style rings_struct --steps 30 --ref_edge 768
 ```
 
 About 6 minutes per video, plus about 20 minutes the first time to load both experts.
@@ -365,6 +475,7 @@ $VB $B/main/oracle/all --tag main_oracle;       $VB $B/b0/none/all --tag b0_none
 $VB $B/b1/line/p1 --tag b1_line_p1;             $VB $B/b1/line/p4 --tag b1_line_p4
 $VB $B/zlat/planner/p1 --tag zlat_planner_p1;   $VB $B/zlat/planner/p4 --tag zlat_planner_p4
 $VB $B/zlat/oracle/all --tag zlat_oracle;       $VB $B/vanilla/none/all --tag vanilla_none
+# zfeat, cap_text, cap_fixed and h3_*: the same eval / VBench calls on their output folders
 
 python src/summarize.py                     # -> results/summary.md / summary.json
 ```
@@ -390,6 +501,9 @@ host names are hard-coded, so elsewhere use the commands above.
 | `run_eval_remote.sh` | EPE and VBench on the 4090s of other machines |
 | `continue_after_enospc.sh`, `resume_openvid_a14b.sh`, `rerender_zlat_planner.sh` | resume after interruptions (NAS full, GPU taken) |
 | `overfit_test.sh` | overfit test on 8 clips, checking that the condition path can learn |
+| `run_caption_a14b.sh`, `bench_caption.sh`, `vbench_caption.sh`, `caption_*.sh` | caption model: training, benchmark renders and scores, renders of our photos |
+| `h3_sched.sh` + `*.jobs`, `h3_*_after.sh`, `h3_probe_round*.sh` | MiniMax-H3 workers on idle GPUs with enough host RAM, then scoring; guide probes |
+| `qual_wan.sh`, `qual_baselines.sh` | baselines on the picked photos for the qualitative comparison |
 
 ---
 
@@ -398,20 +512,23 @@ host names are hard-coded, so elsewhere use the commands above.
 | Path | Contents |
 |---|---|
 | `src/common.py` | paths, constants (65 frames, 320×576, latent 16×17×40×72), ZipMo / Wan VAE / UMT5 loaders, crop geometry |
-| `src/motion_cond.py` | track splatting, injection modes (`y` / `add` / `hybrid` / `latent`), B1's straight-line tracks |
+| `src/motion_cond.py` | track splatting, injection modes (`y` / `add` / `hybrid` / `latent` / `zfeat`), B1's straight-line tracks |
 | `src/train.py`, `src/infer.py` | training one expert; generation (oracle / planner / none) |
 | `src/prep_koala.py`, `src/prep_z.py`, `src/encode_prompt.py` | clip → training `.pt`; z for zlat; prompt embedding |
 | `src/openvid_*.py`, `src/tracking.py`, `src/pexels_fetch.py` | data collection: OpenVid download, CoTracker3 tracking, filtering |
 | `src/dataset_csv.py` | writes [datasets/clips.csv](datasets/clips.csv); rebuilds splits from it |
 | `src/bench_pexels.py`, `src/download_pexels.py`, `src/vbench_eval.py`, `src/summarize.py` | Pexels benchmark: download, rendering, EPE / MSE, VBench, tables |
 | `src/val_loss.py`, `src/plot_loss.py` | validation loss from checkpoints, figures |
+| `src/caption_gemini.py`, `src/caption_custom.py`, `src/embed_captions.py` | action captions (Gemini) and their UMT5 embeddings |
+| `src/h3_ref.py`, `src/h3_probe.py` | MiniMax-H3 Ref2VA baseline; guide-image probes |
+| `src/render_custom.py`, `src/render_baselines_custom.py`, `src/qual_select.py`, `src/qual_compose.py`, `src/vis_tracks.py` | qualitative results on our photos: renders, picks, comparison grids, plan visualization |
 | `src/motion_stats.py`, `src/zipmo_recon_check.py`, `src/vis_clip.py` | data analysis (OpenVid vs Koala), sanity checks |
 | [`datasets/`](datasets/) | list and sources of every clip (CSV) |
 | [`userstudy/`](userstudy/) | user study website (pairwise, Main vs baselines) |
 | [`annotate/`](annotate/) | poke annotation website for our own input photos (qualitative results) |
 | [`docs/`](docs/) | plan, data collection, OpenVid check (some in Chinese) |
 | `results/` | all numbers (JSON), tables and figures |
-| `third_party/` | ZipMo (MIT), CoTracker3 (CC BY-NC 4.0), OpenCV face detector; sources in each `SOURCE.md` |
+| `third_party/` | ZipMo (MIT), CoTracker3 (CC BY-NC 4.0), OpenCV face detector; sources in each `SOURCE.md` (MiniMax-H3 is downloaded separately) |
 
 `data/`, `outputs/` and `logs/` are not tracked by git.
 
@@ -421,6 +538,8 @@ host names are hard-coded, so elsewhere use the commands above.
 - [ZipMo / long-term-motion](https://github.com/CompVis/long-term-motion) (MIT)
 - [CoTracker3](https://github.com/facebookresearch/co-tracker) (CC BY-NC 4.0)
 - [VBench](https://github.com/Vchitect/VBench)
+- [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) (zero-shot baseline only)
+- Action captions: Gemini 3.6 Flash
 - [OpenVid-1M](https://huggingface.co/datasets/nkp37/OpenVid-1M)
 - Pexels benchmark: selected by the ZipMo authors
 - Qualitative input photos: Wikimedia Commons; per-image credits in
