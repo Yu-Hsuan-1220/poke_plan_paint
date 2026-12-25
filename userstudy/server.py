@@ -4,10 +4,13 @@
     python3 userstudy/server.py --port 8765          # behind nginx (nginx serves site/, proxies /api/ here)
     python3 userstudy/server.py --port 8765 --serve-static   # local test without nginx: http://localhost:8765/
 
-Every trial pairs the reference method (main) with one opponent; which video is A (left) is randomized and
-balanced per participant. (clip, opponent) pairs are handed out least-covered first, so answers spread over all
-68 clips x opponents. Each participant also gets --catch attention checks: the real clip played forward vs
-reversed, where Q1 has a right answer (forward follows the arrows).
+Every trial is a two-alternative forced choice: one clip rendered by Ours and by one baseline (Vanilla, B1 or
+MiniMax-H3), side by side (A left, B right). The participant picks the better video on two questions: motion (follows
+the arrows) and realism. Clips = the 22 examples of the project page (build.py), 22 x 3 = 66 pairs. Each participant
+sees every clip once, each with one baseline (8/7/7), Ours on the left in half of them; the baselines rotate so that
+every 3 participants cover all 66 pairs once (the least covered rotation goes to the next participant). Plus --catch
+attention checks on other bench clips: the real clip played forward vs. reversed; the forward one must win the
+motion question. Result: Ours' win rate against each baseline.
 
 State is an append-only JSONL log (userstudy/data/responses.jsonl) replayed at start-up; one process, one lock.
 No IPs or other personal data are stored.
@@ -18,15 +21,12 @@ import csv
 import hmac
 import io
 import json
-import math
 import os
 import random
 import secrets
 import threading
 import time
 import uuid
-from fractions import Fraction
-from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -36,6 +36,9 @@ DATA = os.path.join(HERE, "data")
 MANIFEST = os.path.join(DATA, "manifest.json")
 TOKEN_FILE = os.path.join(DATA, "admin_token.txt")
 PENDING_S = 2 * 3600  # an unanswered assignment counts toward coverage for this long
+SLOTS = "AB"          # A = left, B = right
+REF = "ours"          # every comparison is Ours vs. one baseline
+QUESTIONS = ("q1", "q2")  # q1 = motion (follows the arrows), q2 = realism
 
 LOCK = threading.Lock()
 STATE = {"sessions": {}, "man": None, "man_mtime": 0}
@@ -77,42 +80,56 @@ def replay():
 
 
 # ------------------------------------------------------------------ trials
-def coverage(man):
-    """(clip, opponent) -> answered + recently assigned count."""
+def baselines(man):
+    return [m for m in man["methods"] if m != REF]
+
+
+def coverage():
+    """(clip, baseline) -> answered + recently assigned count (comparison trials only)."""
     cnt, now = {}, time.time()
     for s in STATE["sessions"].values():
         fresh = now - s["created"] < PENDING_S
         for t in s["trials"]:
-            if t["kind"] == "cmp" and (t["i"] in s["answers"] or fresh):
-                cnt[(t["clip"], t["opp"])] = cnt.get((t["clip"], t["opp"]), 0) + 1
+            if t["kind"] == "pair" and (t["i"] in s["answers"] or fresh):
+                k = (t["clip"], t["base"])
+                cnt[k] = cnt.get(k, 0) + 1
     return cnt
 
 
+def rotations(man):
+    """the len(bases) assignments clip -> baseline that together cover every (clip, baseline) pair once: rotation r
+    gives the k-th clip (sorted) baseline (k + r) mod 3, so each baseline gets ~1/3 of the clips (22 -> 8/7/7)."""
+    clips, bases = sorted(man["full_clips"]), baselines(man)
+    return [[(c, bases[(k + r) % len(bases)]) for k, c in enumerate(clips)] for r in range(len(bases))]
+
+
 def new_trials(man):
+    """--trials comparisons: one rotation (the least covered one, so every 3 participants cover all pairs once and a
+    dropout's pairs go to the next people), all clips once each; Ours on the left in half of them."""
     rng = random.Random()
-    ref, opps, clips = man["ref"], man["opponents"], man["clips"]
     n = CFG["trials"]
-    slots = opps * (n // len(opps)) + rng.sample(opps, n % len(opps))
-    rng.shuffle(slots)
-    cnt, used, trials = coverage(man), set(), []
-    for opp in slots:
-        cand = [c for c, v in clips.items() if c not in used and ref in v["videos"] and opp in v["videos"]]
-        if not cand:
-            continue
-        rng.shuffle(cand)
-        c = min(cand, key=lambda c: cnt.get((c, opp), 0))
-        used.add(c)
-        cnt[(c, opp)] = cnt.get((c, opp), 0) + 1
-        trials.append({"kind": "cmp", "clip": c, "opp": opp})
-    left = [True] * (len(trials) // 2) + [False] * (len(trials) - len(trials) // 2)
+    cnt = coverage()
+    rots = rotations(man)
+    rng.shuffle(rots)
+    rot = min(rots, key=lambda r: sum(cnt.get(p, 0) for p in r))  # random among ties
+    chosen = rot[:]
+    rng.shuffle(chosen)
+    chosen.sort(key=lambda p: cnt.get(p, 0))  # fewer than all clips: least covered first
+    chosen = chosen[:n]
+    if n > len(chosen):  # more trials than clips: add pairs of the other rotations, least covered first
+        rest = [p for r in rots for p in r if p not in chosen]
+        rng.shuffle(rest)
+        chosen += sorted(rest, key=lambda p: cnt.get(p, 0))[:n - len(chosen)]
+    rng.shuffle(chosen)
+    left = [True] * (len(chosen) // 2) + [False] * (len(chosen) - len(chosen) // 2)  # Ours left in half the trials
     rng.shuffle(left)
-    for t, l in zip(trials, left):
-        t["a"], t["b"] = (ref, t["opp"]) if l else (t["opp"], ref)
-    catch = [c for c, v in clips.items() if "catch" in v]
-    catch = [c for c in catch if c not in used] or catch
+    trials = [{"kind": "pair", "clip": c, "base": b, "order": [REF, b] if l else [b, REF]}
+              for (c, b), l in zip(chosen, left)]
+    catch = [c for c, v in man["clips"].items() if "catch" in v]  # bench clips outside the study (build.py)
     for c in rng.sample(catch, min(CFG["catch"], len(catch))):
-        a, b = ("gt_fwd", "gt_rev") if rng.random() < 0.5 else ("gt_rev", "gt_fwd")
-        trials.insert(rng.randint(min(2, len(trials)), len(trials)), {"kind": "catch", "clip": c, "a": a, "b": b})
+        order = ["gt_fwd", "gt_rev"]
+        rng.shuffle(order)
+        trials.insert(rng.randint(min(2, len(trials)), len(trials)), {"kind": "catch", "clip": c, "order": order})
     for i, t in enumerate(trials):
         t["i"] = i
     return trials
@@ -127,41 +144,34 @@ def public(man, s):
     out = []
     for t in s["trials"]:
         c = man["clips"][t["clip"]]
-        out.append({"i": t["i"], "image": c["image"], "pokes": c["pokes"],
-                    "A": video_url(man, t["clip"], t["a"]), "B": video_url(man, t["clip"], t["b"])})
+        out.append({"i": t["i"], "image": c["image"], "pokes": c["pokes"], "credit": c.get("credit"),
+                    "videos": [video_url(man, t["clip"], k) for k in t["order"]]})
     return out
 
 
+def valid_choice(x):
+    return isinstance(x, str) and len(x) == 1 and x in SLOTS
+
+
 # ------------------------------------------------------------------ results
-def wilson(k, n, z=1.96):
-    if n == 0:
-        return None, None
-    p = k / n
-    d = 1 + z * z / n
-    c = (p + z * z / (2 * n)) / d
-    r = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
-    return c - r, c + r
+def picked(t, a, q):
+    """the method (or gt_fwd / gt_rev) chosen on question q."""
+    return t["order"][SLOTS.index(a[q])]
 
 
-def binom_p(k, n):
-    """exact two-sided binomial test against 0.5."""
-    if n == 0:
-        return None
-    m = min(k, n - k)
-    tail = sum(math.comb(n, i) for i in range(m + 1))
-    return min(1.0, float(Fraction(2 * tail, 2 ** n)))
+def catch_ok(t, a):
+    return picked(t, a, "q1") == "gt_fwd"
 
 
-def rows(man, exclude_failed):
-    """one dict per answered trial, plus per-participant info."""
-    out, people = [], []
-    ref = man["ref"]
+def participants(exclude_failed):
+    """per participant: info row + list of (trial, answer) of answered comparison trials."""
+    people, data = [], {}
     for pid, s in STATE["sessions"].items():
         tr = {t["i"]: t for t in s["trials"]}
         ch = [(tr[i], a) for i, a in s["answers"].items() if tr[i]["kind"] == "catch"]
-        ok = sum((a["q1"] == "A") == (t["a"] == "gt_fwd") for t, a in ch)
+        ok = sum(catch_ok(t, a) for t, a in ch)
         passed = ok == len(ch)
-        rts = sorted(a.get("rt_ms", 0) for a in s["answers"].values())
+        rts = sorted(a.get("rt_ms") or 0 for a in s["answers"].values())
         fin = s["finish"] or {}
         people.append({"pid": pid[:8], "started": time.strftime("%m-%d %H:%M", time.localtime(s["created"])),
                        "answered": len(s["answers"]), "trials": len(s["trials"]), "finished": bool(s["finish"]),
@@ -170,47 +180,91 @@ def rows(man, exclude_failed):
                        "familiar": fin.get("familiar", ""), "comment": fin.get("comment", "")})
         if exclude_failed and not passed:
             continue
-        for i, a in sorted(s["answers"].items()):
-            t = tr[i]
-            pick = {"A": t["a"], "B": t["b"]}
-            r = {"pid": pid, "trial": i, "kind": t["kind"], "clip": t["clip"], "opponent": t.get("opp", ""),
-                 "A": t["a"], "B": t["b"], "q1": a["q1"], "q2": a["q2"], "q1_pick": pick[a["q1"]],
-                 "q2_pick": pick[a["q2"]], "rt_ms": a.get("rt_ms", ""), "passed_catch": passed,
-                 "answered_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(a["t"]))}
-            if t["kind"] == "cmp":
-                r["ref_wins_q1"], r["ref_wins_q2"] = int(r["q1_pick"] == ref), int(r["q2_pick"] == ref)
-            out.append(r)
-    return out, people
+        got = [(tr[i], a) for i, a in sorted(s["answers"].items()) if tr[i]["kind"] == "pair"]
+        if got:
+            data[pid] = got
+    return people, data
 
 
-def summary(man, exclude_failed):
-    rs, people = rows(man, exclude_failed)
-    by = []
-    for opp in sorted({r["opponent"] for r in rs if r["kind"] == "cmp"} | set(man["opponents"]),
-                      key=lambda o: (o not in man["opponents"], o)):
-        sel = [r for r in rs if r["kind"] == "cmp" and r["opponent"] == opp]
-        e = {"opp": opp, "label": man["labels"].get(opp, opp), "n": len(sel),
-             "clips": len({r["clip"] for r in sel}), "people": len({r["pid"] for r in sel})}
-        for q in ("q1", "q2"):
-            k = sum(r[f"ref_wins_{q}"] for r in sel)
-            lo, hi = wilson(k, len(sel))
-            e[q] = {"wins": k, "rate": k / len(sel) if sel else None, "lo": lo, "hi": hi, "p": binom_p(k, len(sel))}
-        by.append(e)
-    catch = [r for r in rs if r["kind"] == "catch"]
-    return {"ref": man["ref"], "ref_label": man["labels"].get(man["ref"]), "by_opp": by, "people": people,
-            "n_answers": sum(r["kind"] == "cmp" for r in rs),
-            "catch": {"n": len(catch), "correct": sum(r["q1_pick"] == "gt_fwd" for r in catch)},
-            "exclude_failed": exclude_failed}
+def per_person_stats(data, bases):
+    """pid -> question -> baseline -> [Ours wins, comparisons]."""
+    out = {}
+    for pid, trials in data.items():
+        st = {q: {b: [0, 0] for b in bases} for q in QUESTIONS}
+        for t, a in trials:
+            for q in QUESTIONS:
+                st[q][t["base"]][0] += picked(t, a, q) == REF
+                st[q][t["base"]][1] += 1
+        out[pid] = st
+    return out
+
+
+def pooled(stats, pids, bases):
+    """question -> baseline -> Ours' win rate over all comparisons of these participants (None if none)."""
+    res = {}
+    for q in QUESTIONS:
+        res[q] = {}
+        for b in bases:
+            w = sum(stats[p][q][b][0] for p in pids)
+            n = sum(stats[p][q][b][1] for p in pids)
+            res[q][b] = w / n if n else None
+    return res
+
+
+def ci(vals):
+    vals = sorted(vals)
+    return vals[int(0.025 * (len(vals) - 1))], vals[int(0.975 * (len(vals) - 1))]
+
+
+def summary(man, exclude_failed, iters=2000):
+    """Ours' win rate vs. each baseline + 95% CIs from a bootstrap over participants (the unit that is sampled)."""
+    bases = baselines(man)
+    people, data = participants(exclude_failed)
+    out = {"methods": man["methods"], "bases": bases, "labels": man["labels"], "ref": REF, "people": people,
+           "n_people": len(data), "n_answers": sum(len(v) for v in data.values()),
+           "n_clips": len({t["clip"] for v in data.values() for t, _ in v}),
+           "n_pairs": len({(t["clip"], t["base"]) for v in data.values() for t, _ in v}),
+           "n_pairs_total": len(man["full_clips"]) * len(bases), "exclude_failed": exclude_failed,
+           "catch": {"passed": sum(p["passed"] for p in people if p["catch"] != "0/0"),
+                     "checked": sum(p["catch"] != "0/0" for p in people)}}
+    if not data:
+        return out
+    stats = per_person_stats(data, bases)
+    pids = list(stats)
+    est = pooled(stats, pids, bases)
+    rng = random.Random(0)
+    boots = [pooled(stats, [rng.choice(pids) for _ in pids], bases) for _ in range(iters)]
+    for q in QUESTIONS:
+        for b in bases:
+            if est[q][b] is None:
+                continue
+            lo, hi = ci([x[q][b] for x in boots if x[q][b] is not None])
+            est[q][b] = {"v": est[q][b], "lo": lo, "hi": hi,
+                         "wins": sum(stats[p][q][b][0] for p in pids), "n": sum(stats[p][q][b][1] for p in pids)}
+    out["est"] = est
+    return out
 
 
 def to_csv(man):
-    rs, _ = rows(man, False)
-    cols = ["pid", "trial", "kind", "clip", "opponent", "A", "B", "q1", "q2", "q1_pick", "q2_pick", "ref_wins_q1",
-            "ref_wins_q2", "rt_ms", "passed_catch", "answered_at"]
+    """one row per answered trial (comparisons and attention checks)."""
+    passed = {p["pid"]: p["passed"] for p in participants(False)[0]}
+    cols = ["pid", "trial", "kind", "clip", "baseline", "ours_side", "pick_q1", "pick_q2", "ours_wins_q1",
+            "ours_wins_q2", "rt_ms", "passed_catch", "answered_at"]
     buf = io.StringIO()
-    w = csv.DictWriter(buf, cols, extrasaction="ignore")
+    w = csv.DictWriter(buf, cols)
     w.writeheader()
-    w.writerows(rs)
+    for pid, s in STATE["sessions"].items():
+        for i, a in sorted(s["answers"].items()):
+            t = s["trials"][i]
+            p1, p2 = picked(t, a, "q1"), picked(t, a, "q2")
+            pair = t["kind"] == "pair"
+            w.writerow({"pid": pid, "trial": i, "kind": t["kind"], "clip": t["clip"],
+                        "baseline": t.get("base", ""),
+                        "ours_side": ("left" if t["order"][0] == REF else "right") if pair else "",
+                        "pick_q1": p1, "pick_q2": p2,
+                        "ours_wins_q1": int(p1 == REF) if pair else "", "ours_wins_q2": int(p2 == REF) if pair else "",
+                        "rt_ms": a.get("rt_ms", ""), "passed_catch": passed[pid[:8]],
+                        "answered_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(a["t"]))})
     return buf.getvalue()
 
 
@@ -221,6 +275,61 @@ class Handler(SimpleHTTPRequestHandler):
 
     def log_message(self, fmt, *args):  # no client addresses in the logs
         pass
+
+    def static_get(self):
+        """Static files with single byte ranges (206): Safari / iOS will not play an mp4 without them."""
+        rng = self.headers.get("Range", "")
+        path = self.translate_path(self.path)
+        if not (rng.startswith("bytes=") and "," not in rng and os.path.isfile(path)):
+            return super().do_GET()
+        size = os.path.getsize(path)
+        a, _, b = rng[6:].strip().partition("-")
+        try:
+            if a:
+                start, end = int(a), (int(b) if b else size - 1)
+            else:  # suffix range: the last b bytes
+                start, end = max(0, size - int(b)), size - 1
+        except ValueError:
+            return super().do_GET()
+        end = min(end, size - 1)
+        if start > end or start >= size:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(206)
+        self.send_header("Content-Type", self.guess_type(path))
+        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = f.read(min(1 << 16, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
+    def end_headers(self):
+        path = urlparse(self.path).path
+        if self.command == "GET" and not path.startswith("/api/"):
+            sent = b"".join(getattr(self, "_headers_buffer", [])).lower()
+            # advertise byte ranges on full responses too (only if not already sent by static_get)
+            if b"accept-ranges" not in sent:
+                self.send_header("Accept-Ranges", "bytes")
+            # media names are content hashes: cache them; html / js / css must revalidate (no stale app after edits)
+            if b"cache-control" not in sent:
+                self.send_header("Cache-Control", "public, max-age=604800" if path.endswith((".mp4", ".jpg"))
+                                 else "no-cache")
+        super().end_headers()
+
+    def list_directory(self, path):  # --serve-static without nginx: never list site/ or media/
+        self.send(404, {"error": "not found"})
+        return None
 
     def send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
         data = body if isinstance(body, bytes) else (
@@ -249,7 +358,7 @@ class Handler(SimpleHTTPRequestHandler):
         u = urlparse(self.path)
         if not u.path.startswith("/api/"):
             if CFG["serve_static"]:
-                return super().do_GET()
+                return self.static_get()
             return self.send(404, {"error": "not found"})
         try:
             with LOCK:
@@ -287,7 +396,7 @@ class Handler(SimpleHTTPRequestHandler):
                     s = STATE["sessions"].get(b.get("pid"))
                     i = b.get("i")
                     if s is None or not isinstance(i, int) or not 0 <= i < len(s["trials"]) \
-                            or b.get("q1") not in ("A", "B") or b.get("q2") not in ("A", "B"):
+                            or not all(valid_choice(b.get(q)) for q in QUESTIONS):
                         return self.send(400, {"error": "bad answer"})
                     rt = b.get("rt_ms")
                     log({"type": "answer", "pid": b["pid"], "i": i, "q1": b["q1"], "q2": b["q2"],
@@ -310,7 +419,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--trials", type=int, default=24, help="comparison trials per participant")
+    ap.add_argument("--trials", type=int, default=22, help="comparisons (Ours vs. one baseline) per participant")
     ap.add_argument("--catch", type=int, default=2, help="attention-check trials per participant")
     ap.add_argument("--log", default=os.path.join(DATA, "responses.jsonl"))
     ap.add_argument("--serve-static", action="store_true", help="also serve site/ (local testing without nginx)")
@@ -326,9 +435,10 @@ def main():
     CFG.update(trials=a.trials, catch=a.catch, log=a.log, serve_static=a.serve_static,
                token=os.environ.get("STUDY_ADMIN_TOKEN") or (
                    open(TOKEN_FILE).read().strip() if os.path.exists(TOKEN_FILE) else None))
-    manifest()
+    man = manifest()
+    assert REF in man["methods"], f"manifest has no '{REF}': rerun userstudy/build.py"
     replay()
-    print(f"{len(STATE['sessions'])} sessions replayed; opponents {STATE['man']['opponents']}; "
+    print(f"{len(STATE['sessions'])} sessions replayed; methods {man['methods']}; "
           f"admin {'on' if CFG['token'] else 'OFF (no token)'}; http://{a.host}:{a.port}/", flush=True)
     ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()
 

@@ -142,6 +142,7 @@ dropout 0.1.
 | zlat | no tracks: `z` goes through an MLP into 256 tokens appended to the text tokens for cross-attention (`--mode latent`; port of the teammate's 5B method B, with positions initialized from sin/cos codes of ZipMo's 16×16 grid) | is an implicit z condition enough? |
 | zfeat | no explicit tracks: the frozen ZipMo decoder, queried at every latent-grid cell, gives its last hidden state (768-d) at each latent frame → LayerNorm → Linear 768→128 → GELU → zero-init Conv3d added to the patch embedding (`--mode zfeat`) | is a spatially aligned implicit condition enough? |
 | **Caption model** | Main + a per-clip action caption instead of the fixed prompt (`--captions`); "Ours" on the project page | does saying what moves help? |
+| Caption model w/o adapter | the caption model retrained with path 1 only (`--mode y`, no disp/occ adapter; `scripts/run_cap_y.sh`) | what does the motion adapter add? |
 | MiniMax-H3 | zero-shot, no fine-tuning: [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) Ref2VA with the first frame plus a copy with the pokes drawn on it, and a prompt explaining the drawing (`src/h3_ref.py`) | can a reference-to-video model follow pokes drawn on an image? |
 
 Upper-bound references: Main, zlat and the caption model with the **oracle z**, i.e. the `z` encoded from the 40
@@ -228,6 +229,10 @@ The 1-poke tables, all metrics and every CI are in [results/summary.md](results/
   tracks falls from 86.4 to 29.0 (4 pokes; paired difference −57.4 [−82.1, −36.7], better on 94% of the clips). The
   renderer follows the motion code it is given; the remaining gap is the planner guessing the motion the pokes leave
   open.
+- **The motion adapter keeps the image sharp.** Retrained without it (path 1 only), the caption model follows the
+  pokes just as well (EPE 11.43 / 8.40 vs. 10.22 / 8.25 for 1 / 4 pokes, not significant), but imaging quality drops
+  significantly (62.84 / 63.63 vs. 64.99 / 64.97), along with subject consistency and both i2v scores; against the
+  original Wan2.2, 5 of 7 VBench scores drop significantly instead of 2. Numbers: `results/{bench,vbench}/cap_y*`.
 - **zfeat does not learn either.** Feeding the frozen ZipMo decoder's spatially aligned features instead of explicit
   tracks leaves EPE at 20.2, and its validation loss is the same with or without the condition (table below).
 - **MiniMax-H3 does not follow drawn pokes.** Its EPE (19.1) is no better than a static video (16.3), and it copies
@@ -304,16 +309,26 @@ All videos are on the **[project page](https://yu-hsuan-1220.github.io/poke-plan
 
 ### 4. User study
 
-> 🚧 **To do**: the website is done ([userstudy/](userstudy/)); data collection has not started.
+See [userstudy/](userstudy/) (site, server, `analyze.py`). Pairwise, two-alternative forced choice: each trial shows
+the first frame with the pokes, then **Ours vs. one baseline** (Vanilla Wan2.2, B1 or MiniMax-H3) side by side, played
+in sync, on the 22 examples of the project page. Two questions (the site is in Traditional Chinese):
 
-Design: each trial shows the first frame with the poke arrows and plays **Main vs. another method** (B0 / B1 /
-zlat) in sync, left/right randomized. Two forced-choice questions:
+- **Motion**: in which video does the point in the green ring end up more precisely in the red ring?
+- **Realism**: ignoring the rings, which video looks more like real footage?
 
-- **Motion**: which video's motion better follows the arrows?
-- **Realism**: ignoring the arrows, which video looks more like real footage?
+Each participant judges every example once against one baseline (rotated so that every 3 participants cover all 66
+example–baseline pairs), plus 2 attention checks (a real clip forward vs. reversed). 24 participants made 488
+comparisons; every pair was judged 7–9 times. Ours' win rate, 95% CI from a bootstrap over participants (10k
+resamples), wins / comparisons:
 
-24 trials per participant plus 2 attention checks (a real video played forward vs. reversed). We will report
-Main's win rate with a Wilson 95% CI and an exact binomial test.
+| Ours vs. | Motion | Realism |
+|---|---|---|
+| Vanilla Wan2.2 | 90% [85, 94] (147/164) | 65% [56, 73] (106/164) |
+| B1: straight-line poke | 94% [90, 97] (151/161) | 89% [83, 95] (143/161) |
+| MiniMax-H3 | 99% [97, 100] (161/163) | 75% [64, 85] (123/163) |
+
+Every CI lies above 50%. All participants are included; 20 of the 22 who reached the attention checks passed them
+(details in [userstudy/README.md](userstudy/README.md)). Numbers: `results/userstudy/summary.{md,json}`.
 
 ---
 
@@ -333,8 +348,10 @@ Main's win rate with a Wilson 95% CI and an exact binomial test.
    similarity scores. With the oracle z it reproduces the real motion of the whole scene (MSE 86 → 29).
 6. **A zero-shot reference-to-video model cannot take pokes as drawings**: MiniMax-H3 does not follow them and
    copies the marks into the video.
-7. **Still open**: VBench consistency cannot tell "moves more" from "lower quality"; realism will be judged by the
-   user study.
+7. **People prefer our videos**: in the user study Ours wins 90–99% of the motion and 65–89% of the realism
+   comparisons against Vanilla Wan2.2, B1 and MiniMax-H3, every CI above 50%.
+8. **The motion adapter matters for quality**: without it the pokes are followed as well, but imaging quality and
+   consistency drop significantly.
 
 **Limitations and next steps**
 
@@ -524,7 +541,9 @@ host names are hard-coded, so elsewhere use the commands above.
 | `src/render_custom.py`, `src/render_baselines_custom.py`, `src/qual_select.py`, `src/qual_compose.py`, `src/vis_tracks.py` | qualitative results on our photos: renders, picks, comparison grids, plan visualization |
 | `src/motion_stats.py`, `src/zipmo_recon_check.py`, `src/vis_clip.py` | data analysis (OpenVid vs Koala), sanity checks |
 | [`datasets/`](datasets/) | list and sources of every clip (CSV) |
-| [`userstudy/`](userstudy/) | user study website (pairwise, Main vs baselines) |
+| `src/paper_figs.py`, `src/teaser_fig.py` | report figures: frame strips per method, teaser (Fig. 1) |
+| [`userstudy/`](userstudy/) | user study website (pairwise, Ours vs. baselines) and its analysis (`analyze.py`) |
+| [`supplementary/`](supplementary/) | supplementary material: comparison videos, figures, credits, LaTeX source, zip packing (`pack.sh`) |
 | [`annotate/`](annotate/) | poke annotation website for our own input photos (qualitative results) |
 | [`docs/`](docs/) | plan, data collection, OpenVid check (some in Chinese) |
 | `results/` | all numbers (JSON), tables and figures |

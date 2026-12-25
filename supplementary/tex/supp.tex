@@ -1,0 +1,214 @@
+% Supplementary material, CSIC30191 Image and Video Generations, NYCU Fall 2026. CVPR author kit.
+% Build: tectonic supp.tex   (XeTeX; figures from ../make_figs.py, examples.tex from ../make_credits.py)
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage{cvpr}
+\input{preamble}
+
+\usepackage{fontspec}
+\setmainfont{texgyretermes}[Extension=.otf, UprightFont=*-regular, BoldFont=*-bold, ItalicFont=*-italic,
+  BoldItalicFont=*-bolditalic]
+\setsansfont{texgyreheros}[Extension=.otf, UprightFont=*-regular, BoldFont=*-bold, ItalicFont=*-italic,
+  BoldItalicFont=*-bolditalic]
+\setmonofont{texgyrecursor}[Extension=.otf, UprightFont=*-regular, BoldFont=*-bold, ItalicFont=*-italic,
+  BoldItalicFont=*-bolditalic]
+\usepackage{xeCJK}
+\setCJKmainfont{Noto Serif CJK TC}
+
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{microtype}
+\definecolor{cvprblue}{rgb}{0.21,0.49,0.74}
+\usepackage[pagebackref,breaklinks,colorlinks,allcolors=cvprblue]{hyperref}
+
+\def\confName{CVPR}
+\def\confYear{2027}
+\renewcommand{\thesection}{\Alph{section}}
+\renewcommand{\thefigure}{S\arabic{figure}}
+\renewcommand{\thetable}{S\arabic{table}}
+\newlength{\fh}
+\newcommand{\fr}[1]{\includegraphics[height=\fh]{#1}}
+
+\title{Poke, Plan, Paint: Poke-Controlled Image-to-Video Generation\\with ZipMo Motion Planning}
+
+\begin{document}
+\maketitlesupplementary
+
+\begin{figure*}[t]
+\centering
+\setlength{\fh}{0.104\linewidth}
+\setlength{\tabcolsep}{1pt}
+\begin{tabular}{@{}rccccc@{}}
+& {\small Input + pokes} & {\small\textbf{Ours}} & {\small Vanilla Wan2.2} & {\small B1: straight-line pokes} &
+  {\small MiniMax-H3} \\
+\rotatebox{90}{\hspace{0.9em}\small Cat} & \fr{fig/last_cat_input} & \fr{fig/last_cat_ours} &
+  \fr{fig/last_cat_vanilla} & \fr{fig/last_cat_b1} & \fr{fig/last_cat_h3} \\
+\rotatebox{90}{\hspace{0.6em}\small Cows} & \fr{fig/last_cows_input} & \fr{fig/last_cows_ours} &
+  \fr{fig/last_cows_vanilla} & \fr{fig/last_cows_b1} & \fr{fig/last_cows_h3} \\
+\rotatebox{90}{\hspace{0.1em}\small Walking man} & \fr{fig/last_walking_man_input} & \fr{fig/last_walking_man_ours} &
+  \fr{fig/last_walking_man_vanilla} & \fr{fig/last_walking_man_b1} & \fr{fig/last_walking_man_h3} \\
+\end{tabular}
+\vspace{-0.6em}
+\caption{\textbf{Last frames} of three of the 22 comparison videos (\texttt{videos/03\_cat}, \texttt{06\_cows},
+\texttt{21\_walking\_man}), with the pokes drawn on top: each green ring (start) should end inside its red ring.
+The videos show all 65 frames.}
+\label{fig:last}
+\vspace{-0.8em}
+\end{figure*}
+
+\section{Contents}
+\label{sec:contents}
+
+\begin{itemize}\itemsep0pt
+\item \texttt{supplementary.pdf}: this document.
+\item \texttt{videos/}: 22 comparison videos, one per example on our project page, which are also the user-study
+clips (\cref{sec:examples}). Each is a $2{\times}2$ grid, Ours next to Vanilla Wan2.2, B1 and MiniMax-H3, with the
+pokes drawn on every frame (green ring: start, red ring: target, numbers for several pokes), and the action prompt
+on top.
+\item \texttt{project\_page/}: an offline copy of
+\href{https://yu-hsuan-1220.github.io/poke-plan-paint/}{our project page}; open \texttt{index.html} in a browser.
+\item \texttt{CREDITS.md}: sources and licenses of the input images.
+\end{itemize}
+Code: \url{https://github.com/Yu-Hsuan-1220/poke_plan_paint}.
+
+\section{The 22 examples}
+\label{sec:examples}
+
+\Cref{tab:examples} lists them. \textbf{13 web photos} from Wikimedia Commons: we drew 1--4 pokes per photo
+and wrote a short note of the intended motion, which Gemini~\cite{gemini2023} turned into an English action
+caption in the style of our training captions. For each poke set we rendered up to five planner samples (plan and
+render seed $k$) and picked one for the page; Vanilla and B1 use the same seed, MiniMax-H3 its first
+sample. \textbf{9 Pexels clips} from ZipMo's benchmark~\cite{stracke2026zipmo}: the pokes are the first 1 or 4
+ground-truth tracks, as in the main paper, and every method shows its first sample. Every generated video is
+$576{\times}320$, 65 frames at 16\,fps.
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\input{examples}
+\vspace{-0.6em}
+\caption{\textbf{Examples} of the project page, the comparison videos and the user study.}
+\label{tab:examples}
+\vspace{-1em}
+\end{table}
+
+\section{User study}
+\label{sec:user}
+
+\paragraph{Task.} Each trial shows the input frame with the pokes, then our video and one baseline's on the same
+example side by side (A and B, looped in sync, with a shared timeline). The participant picks one video on two
+questions, with no tie option. The site is in Traditional Chinese:
+\begin{itemize}\itemsep0pt
+\item \textbf{Motion}: 哪一部影片裡，綠圈上的東西最後更準確地停在紅圈裡？ (In which video does the point in the green
+ring end up more precisely in the red ring?) A hint says to judge the final position, not just the direction.
+\item \textbf{Realism}: 先不管圈圈，哪一部影片看起來比較像真實拍攝的影片？ (Ignoring the rings, which video looks more
+like real footage?)
+\end{itemize}
+The rings are drawn on both videos by default and can be switched off. Answers can be given at any time, and
+earlier answers can be revisited with a back button. Before the first trial, an example shows what a correct answer looks like
+(\cref{fig:example}): only the clip where the point ends inside the red ring follows the poke.
+
+\begin{figure}[t]
+\centering
+\setlength{\fh}{0.182\linewidth}
+\setlength{\tabcolsep}{1pt}
+\begin{tabular}{@{}ccc@{}}
+\fr{fig/example_input} & \fr{fig/example_good} & \fr{fig/example_short} \\
+{\scriptsize Input + poke} & {\scriptsize \textbf{Correct}: ends in the ring} & {\scriptsize Wrong: stops halfway} \\
+\end{tabular}
+\vspace{-0.6em}
+\caption{\textbf{Instruction example} shown to participants (last frames). The right video is the real clip slowed
+down so the book only gets halfway: right direction, wrong end position. The clip is from the Pexels benchmark and
+appears nowhere else in the study.}
+\label{fig:example}
+\vspace{-1em}
+\end{figure}
+
+\paragraph{Assignment.} Each session has 22 comparisons: every example once, each against one baseline (8/7/7
+per baseline), with our video on the left in half of them, in random order. The 22 examples $\times$ 3 baselines
+give 66 pairs; the baselines rotate over the examples in three fixed patterns, and each new session gets the
+least-covered one, so every three sessions cover all 66 pairs.
+
+\paragraph{Attention check.} Two extra trials per session compare a real Pexels clip played forward with the same
+clip reversed, on six benchmark clips with large motion that are not study examples. The forward clip follows the
+pokes, so it should win the motion question.
+
+\paragraph{Participants.} Each session counts as one participant; a person could take the study more than once.
+The 24 participants made 488 comparisons: 22 completed the study, and two stopped after 1 and 3 comparisons, whose
+answers are kept. Every one of the 66 pairs was judged 7--9 times. 20 of the 22 participants who reached the
+attention checks passed them; the numbers here and in the main paper include all participants. No names, IP
+addresses or other personal data were stored.
+
+\paragraph{Statistics.} The win rate is the share of comparisons in which our video was picked. The 95\% confidence
+interval comes from a bootstrap over participants (10k resamples, percentile interval)~\cite{efron1993bootstrap},
+so answers from one participant stay together.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Ours vs. & Motion & Realism \\
+\midrule
+Vanilla Wan2.2 & 89.6\% [85, 94] (147/164) & 64.6\% [56, 73] (106/164) \\
+B1             & 93.8\% [90, 97] (151/161) & 88.8\% [83, 95] (143/161) \\
+MiniMax-H3     & 98.8\% [97, 100] (161/163) & 75.5\% [64, 85] (123/163) \\
+\bottomrule
+\end{tabular}
+\vspace{-0.6em}
+\caption{\textbf{User study}: our win rate, 95\% CI and votes (ours / comparisons). Every CI is above 50\%.}
+\label{tab:user}
+\vspace{-1em}
+\end{table}
+
+\section{Implementation details}
+\label{sec:impl}
+
+\Cref{tab:impl} collects the settings of our model; the main paper describes the method.
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{0.3\linewidth}p{0.66\linewidth}@{}}
+\toprule
+Video & $576{\times}320$, 65 frames; Wan2.2 latent $17{\times}40{\times}72$ ($16$ channels) \\
+Planner & ZipMo, frozen; $z\in\mathbb{R}^{256\times16}$ decoded at the 2880 latent cell centers \\
+Splatting & latent frame $\tau\ge1$ uses track step $4\tau{-}1.5$; bilinear weights; feature and displacement are
+  weighted means, occupancy $=\min(1,\sum b)$; displacement in $[-1,1]$ image coordinates $\times4$ \\
+Path 1 & $y'_\tau = o_\tau G^{\mathrm{feat}}_\tau + (1-o_\tau)\,y_\tau$ for $\tau\ge1$; mask unchanged \\
+Path 2 (adapter) & Conv3d $3\to5120$, kernel = stride $=1{\times}2{\times}2$ (the patch-embedding grid), zero init,
+  output added to the patch embedding; one per expert \\
+Trained & LoRA $r{=}32$, $\alpha{=}32$ on $q,k,v,o$ of all self- and cross-attention layers (104.9M per expert);
+  adapter (0.07M per expert) \\
+Frozen & patch embedding, feed-forward layers, VAE, text encoder, ZipMo \\
+Optimization & AdamW, lr $10^{-4}$, no weight decay; 4000 steps, batch 1, per expert; high-noise expert
+  $\sigma\ge0.9$, low-noise expert $\sigma<0.9$ \\
+Condition & 3 random subsets of 40 CoTracker3 tracks per clip, encoded to $z_{gt}$; motion dropped with $p{=}0.1$,
+  caption replaced by a generic prompt with $p{=}0.2$ \\
+Inference & 30 steps, shift 3; motion guidance 3, unconditional branch = vanilla $y$, no adapter, same prompt \\
+Hardware & one RTX A6000 (48\,GB), about 20\,h per expert \\
+\bottomrule
+\end{tabular}
+\vspace{-0.6em}
+\caption{\textbf{Settings} of our model.}
+\label{tab:impl}
+\vspace{-1em}
+\end{table}
+
+\paragraph{What the adapter sees.} The adapter input is the displacement and occupancy of each cell. Occupancy
+marks holes and cells that are only partly covered, such as the region an object uncovers as it moves. Collisions
+are marked only indirectly: occupancy is clipped at 1, so a cell two tracks land on looks covered, but its averaged
+displacement (\eg, half the displacement where a moving object overlaps static background) differs from its
+neighbors'. Giving the unclipped coverage, or the spread of displacements per cell, is a possible extension.
+
+{\small
+\bibliographystyle{ieeenat_fullname}
+\bibliography{refs}
+}
+
+\end{document}

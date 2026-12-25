@@ -25,16 +25,39 @@
     <div class="card">
       <h2>每一題你會看到</h2>
       <ol class="steps">
-        <li><b>輸入圖片</b>：影片的第一幀，上面畫有幾個彩色<b>箭頭</b>。每個箭頭的意思是：<em>起點（圓點）上的東西，應該在影片中移動到箭頭尖端的位置。</em></li>
-        <li><b>兩部影片 A、B</b>：由不同方法生成，會同時播放並自動重複。左右順序是隨機的。</li>
-        <li><b>兩個問題</b>：
+        <li><b>輸入圖片</b>：影片的第一幀，上面畫有<span class="ring g"></span><b>綠圈</b>和<span class="ring r"></span><b>紅圈</b>（中間用白線連起來）。意思是：<em>綠圈上的東西，在影片結束時要剛好停在紅圈的位置。</em>有好幾組時會標上編號；綠圈和紅圈疊在同一個地方，代表那個點要保持不動。</li>
+        <li><b>兩部影片 A 和 B</b>：由兩種不同方法生成，會同時播放並自動重複。哪個方法是 A、哪個是 B 是隨機的。</li>
+        <li><b>兩個問題，各選出比較好的一部</b>：
           <ul>
-            <li><b>動作</b>：哪一部影片的運動比較符合箭頭的指示？</li>
-            <li><b>真實感</b>：先不管箭頭，哪一部影片看起來比較像真實拍攝的影片？</li>
+            <li><b>動作</b>：哪一部影片裡，綠圈上的東西最後更準確地停在紅圈裡？</li>
+            <li><b>真實感</b>：先不管圈圈，哪一部影片看起來比較像真實拍攝的影片？</li>
           </ul>
         </li>
       </ol>
-      <p class="muted">兩部影片都至少完整播放一次後才能作答。就算很難分辨，也請憑第一印象選一部。兩題請分開判斷：動作比較對的影片，不一定比較真實。</p>
+      <p class="muted">選錯了直接點另一個就好。就算很難分辨，也請憑第一印象選一個（沒有「一樣好」的選項）。兩題請分開判斷：動作比較對的影片，不一定比較真實。</p>
+    </div>
+
+    <div class="card example">
+      <h2>範例：要「停在紅圈裡」，不是只有方向對</h2>
+      <p>這組指示的意思是：桌上的書（綠圈）要被拿起來，最後停在紅圈的位置。下面兩部影片方向都對，但只有左邊那部真的做到了。</p>
+      <div class="ex-grid">
+        <figure>
+          <div class="ex-label">輸入圖片</div>
+          <div class="media-box"><img id="ex-img" src="example/input.jpg" alt="範例輸入圖片">
+            <svg class="pokes ex-pokes" viewBox="0 0 576 320" preserveAspectRatio="none" aria-hidden="true"></svg></div>
+        </figure>
+        <figure>
+          <div class="ex-label good">✓ 符合：書最後停在紅圈裡</div>
+          <div class="media-box"><video class="ex-vid" src="example/good.mp4" muted playsinline loop autoplay preload="auto"></video>
+            <svg class="pokes ex-pokes" viewBox="0 0 576 320" preserveAspectRatio="none" aria-hidden="true"></svg></div>
+        </figure>
+        <figure>
+          <div class="ex-label bad">✗ 不符合：方向對，但只拿到一半，沒到紅圈</div>
+          <div class="media-box"><video class="ex-vid" src="example/short.mp4" muted playsinline loop autoplay preload="auto"></video>
+            <svg class="pokes ex-pokes" viewBox="0 0 576 320" preserveAspectRatio="none" aria-hidden="true"></svg></div>
+        </figure>
+      </div>
+      <p class="muted small">「動作」那題請以影片<b>最後</b>的位置判斷：哪一部讓綠圈上的東西更準確地到達紅圈，就選哪一部。（範例影片：Pexels）</p>
     </div>
 
     <p class="muted small">建議使用電腦或平板，畫面比較大、比較好比較。中途關掉網頁沒關係，下次打開會從原本的題目繼續。</p>
@@ -49,53 +72,43 @@
           <img id="input-img" alt="輸入的第一幀">
           <svg class="pokes" id="input-pokes" viewBox="0 0 576 320" preserveAspectRatio="none" aria-hidden="true"></svg>
         </div>
-        <figcaption>輸入圖片與動作指示：圓點上的東西應該沿箭頭移動到尖端。</figcaption>
+        <figcaption>輸入圖片：綠圈上的東西，最後要剛好停在紅圈裡。</figcaption>
+        <p class="credit" id="credit" hidden></p>
       </figure>
     </div>
 
-    <div class="videos">
-      <figure class="vid">
-        <div class="vid-label">影片 A</div>
-        <div class="media-box">
-          <video id="vA" muted playsinline preload="auto"></video>
-          <svg class="pokes overlay" viewBox="0 0 576 320" preserveAspectRatio="none" aria-hidden="true"></svg>
-        </div>
-      </figure>
-      <figure class="vid">
-        <div class="vid-label">影片 B</div>
-        <div class="media-box">
-          <video id="vB" muted playsinline preload="auto"></video>
-          <svg class="pokes overlay" viewBox="0 0 576 320" preserveAspectRatio="none" aria-hidden="true"></svg>
-        </div>
-      </figure>
+    <div class="videos" id="videos">
+      <!-- two <figure class="vid"> (A, B) are built by app.js -->
+    </div>
+
+    <div class="timeline-row" aria-hidden="true">
+      <span class="muted small">播放進度（兩部同步）</span>
+      <div class="timeline"><div class="tl-fill" id="tl-fill"></div></div>
+      <span class="muted small tl-time" id="tl-time"></span>
     </div>
 
     <div class="controls">
       <button id="replay" class="ghost">⟲ 從頭重播</button>
-      <label class="toggle"><input type="checkbox" id="overlay-toggle"> 在影片上也顯示箭頭</label>
+      <label class="toggle"><input type="checkbox" id="overlay-toggle" checked> 在影片上也顯示圈圈</label>
       <span id="watch-hint" class="muted small"></span>
     </div>
 
     <div class="questions">
       <div class="q" data-q="q1">
-        <div class="q-title"><span class="q-tag">動作</span>哪一部影片的運動比較符合箭頭的指示？</div>
-        <div class="q-hint">看圓點上的東西有沒有往箭頭方向移動，最後是否停在箭頭尖端附近。</div>
-        <div class="choices">
-          <button class="choice" data-v="A" disabled>影片 A</button>
-          <button class="choice" data-v="B" disabled>影片 B</button>
-        </div>
+        <div class="q-title"><span class="q-tag">動作</span>哪一部影片裡，綠圈上的東西最後更準確地停在紅圈裡？</div>
+        <div class="q-hint">要看最後停的位置準不準，不是只看方向對不對：走一半就停、或衝過頭，都不算準。</div>
+        <div class="choices"></div>
       </div>
       <div class="q" data-q="q2">
-        <div class="q-title"><span class="q-tag">真實感</span>先不管箭頭，哪一部影片看起來比較像真實拍攝的影片？</div>
+        <div class="q-title"><span class="q-tag">真實感</span>先不管圈圈，哪一部影片看起來比較像真實拍攝的影片？</div>
         <div class="q-hint">注意物體有沒有變形、融化、憑空出現或消失，有沒有殘影、閃爍，動作是否自然。</div>
-        <div class="choices">
-          <button class="choice" data-v="A" disabled>影片 A</button>
-          <button class="choice" data-v="B" disabled>影片 B</button>
-        </div>
+        <div class="choices"></div>
       </div>
     </div>
 
     <div class="next-row">
+      <button id="prev" class="ghost">← 上一題</button>
+      <span class="spacer"></span>
       <span id="save-status" class="muted small"></span>
       <button id="next" class="primary" disabled>下一題 →</button>
     </div>
@@ -104,6 +117,7 @@
   <!-- done -->
   <section id="done" class="screen" hidden>
     <h1>完成了，謝謝你！</h1>
+    <p><button id="review" class="ghost">← 回去看看填了什麼</button></p>
     <div id="feedback" class="card">
       <p>最後兩個選填問題：</p>
       <fieldset class="radios">
@@ -118,6 +132,10 @@
       <button id="send-feedback" class="primary">送出</button>
     </div>
     <p id="feedback-thanks" class="muted" hidden>已收到，可以關閉這個網頁了。</p>
+    <div class="again-row">
+      <p class="muted small">想再幫忙一次嗎？下一份會換成不同的影片組合。</p>
+      <button id="again" class="ghost">再填一份 →</button>
+    </div>
   </section>
 
   <section id="error" class="screen" hidden>

@@ -15,14 +15,15 @@ async function get(path) {
   return r;
 }
 
-function qCell(q) {
-  if (!q || q.rate == null) return "<td>—</td><td></td><td>—</td>";
-  const cls = q.p < 0.05 ? (q.rate > 0.5 ? "sig" : "sig neg") : "";
-  const bar = `<div class="winbar" title="95% CI ${pct(q.lo)} – ${pct(q.hi)}">
-      <div class="ci" style="left:${100 * q.lo}%;width:${100 * (q.hi - q.lo)}%"></div>
-      <div class="half"></div><div class="pt" style="left:${100 * q.rate}%"></div></div>`;
-  const p = q.p < 0.001 ? "<0.001" : q.p.toFixed(3);
-  return `<td class="${cls}">${pct(q.rate)} <span class="muted small">(${q.wins})</span></td><td>${bar}</td><td class="${cls}">${p}</td>`;
+const QS = [["q1", "動作"], ["q2", "真實感"]];
+
+function winCell(e) {
+  if (!e) return "<td>—</td><td></td>";
+  const cls = e.lo > 0.5 ? "sig" : e.hi < 0.5 ? "sig neg" : "";
+  const bar = `<div class="winbar" title="95% CI ${pct(e.lo)} – ${pct(e.hi)}">
+      <div class="ci" style="left:${100 * e.lo}%;width:${100 * (e.hi - e.lo)}%"></div>
+      <div class="half"></div><div class="pt" style="left:${100 * e.v}%"></div></div>`;
+  return `<td class="${cls}">${pct(e.v)} <span class="muted small">(${e.wins}/${e.n}) [${pct(e.lo)}, ${pct(e.hi)}]</span></td><td>${bar}</td>`;
 }
 
 async function load() {
@@ -39,14 +40,14 @@ async function load() {
   const P = d.people, fin = P.filter(p => p.finished || p.answered === p.trials).length;
   const passed = P.filter(p => p.passed && p.catch !== "0/0").length, checked = P.filter(p => p.catch !== "0/0").length;
   $("#tiles").innerHTML = [
-    ["受試者（開始）", P.length], ["完成全部題目", fin], ["比較作答數", d.n_answers],
+    ["受試者（開始）", P.length], ["完成全部題目", fin], ["納入分析的人數", d.n_people],
+    ["比較作答數", d.n_answers], ["涵蓋配對（clip × baseline）", `${d.n_pairs} / ${d.n_pairs_total}`],
     ["注意力檢查通過", checked ? `${passed} / ${checked}` : "—"],
   ].map(([k, v]) => `<div class="tile"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join("");
 
-  $("#by-title").textContent = `${d.ref_label || d.ref} 的勝率`;
-  $("#by-table").innerHTML = `<tr><th>對手</th><th>n 題</th><th>clip 數</th><th>人數</th>
-      <th>動作：main 勝率</th><th></th><th>p</th><th>真實感：main 勝率</th><th></th><th>p</th></tr>` +
-    d.by_opp.map(e => `<tr><td>${esc(e.label)}</td><td>${e.n}</td><td>${e.clips}</td><td>${e.people}</td>${qCell(e.q1)}${qCell(e.q2)}</tr>`).join("");
+  const L = m => esc(d.labels[m] || m), E = d.est;
+  $("#win-table").innerHTML = `<tr><th>Ours 對上</th>${QS.map(([, n]) => `<th>${n}：Ours 勝率</th><th></th>`).join("")}</tr>` +
+    d.bases.map(b => `<tr><td>${L(b)}</td>` + QS.map(([q]) => winCell(E && E[q][b])).join("") + "</tr>").join("");
 
   $("#people-table").innerHTML = `<tr><th>id</th><th>開始</th><th>進度</th><th>注意力檢查</th><th>中位作答秒數</th><th>熟悉度</th><th>留言</th></tr>` +
     P.sort((a, b) => b.started.localeCompare(a.started)).map(p => `<tr>

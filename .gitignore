@@ -23,3 +23,10 @@ src/site_build.py
 third_party/MiniMax-H3/
 logs
 logs.moved/
+
+# report source lives outside the repo (symlink); supplementary build outputs (videos, page copy, PDF, zip)
+/report
+supplementary/build/
+supplementary/stage/
+supplementary/tex/*.pdf
+supplementary/tex/*.log

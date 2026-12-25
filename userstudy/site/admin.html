@@ -30,9 +30,9 @@
     <div class="tiles" id="tiles"></div>
 
     <div class="card">
-      <h2 id="by-title">main 的勝率</h2>
-      <p class="muted small">每一列是 main 對上一個方法的所有比較。勝率 = 選 main 的比例；條狀圖是 95% Wilson 信賴區間，中線是 50%。p 值是對 50% 的雙尾精確二項檢定，<span class="sig">綠色</span> = main 顯著較好，<span class="sig neg">紅色</span> = main 顯著較差（p &lt; 0.05）。同一個人的多題作答彼此相關，正式報告請用 CSV 做以人為單位的分析。</p>
-      <div class="table-wrap"><table id="by-table"></table></div>
+      <h2>Ours 對各 baseline 的勝率</h2>
+      <p class="muted small">Ours 對上該方法時被選為比較好的比例（括號是勝場 / 比較次數）；條狀圖是 95% 信賴區間（以受試者為單位 bootstrap，2000 次），中線是 50%。<span class="sig">綠色</span> = 區間整個高於 50%（Ours 顯著較好），<span class="sig neg">紅色</span> = 整個低於 50%。</p>
+      <div class="table-wrap"><table id="win-table"></table></div>
     </div>
 
     <div class="card">
